@@ -7,7 +7,7 @@ then CUDA, then CPU (DESIGN.md §6.1); v2 was CPU-only.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 import cv2
 import numpy as np
@@ -17,9 +17,10 @@ from matchlive.common.cache import _file_id
 from matchlive.common.types import Detection
 
 # RF-DETR class ids for this soccer model (checkpoint class_names are
-# ['ball', 'goalkeeper', 'referee', 'player']). Referees (id 2) are dropped, as in v2;
-# the values are the only role names used in the package.
+# ['ball', 'goalkeeper', 'referee', 'player']). Referees (id 2) are dropped in the live
+# pipeline, as in v2; ALL_CLASS_ID_TO_ROLE keeps all four classes for benchmark evaluation.
 CLASS_ID_TO_ROLE = {0: "ball", 1: "goalkeeper", 3: "player"}
+ALL_CLASS_ID_TO_ROLE = {0: "ball", 1: "goalkeeper", 2: "referee", 3: "player"}
 
 # ImageNet normalization used at training time, folded into one multiply-subtract per
 # channel on 0-255 input: (x / 255 - mean) / std == x * scale - offset.
@@ -30,15 +31,16 @@ _INPUT_OFFSET = _INPUT_MEAN / _INPUT_STD
 
 
 def to_detections(boxes_ltwh: np.ndarray, scores: np.ndarray, class_ids: np.ndarray,
-                  confidence: float) -> list[Detection]:
+                  confidence: float, *,
+                  class_id_to_role: Mapping[int, str] = CLASS_ID_TO_ROLE) -> list[Detection]:
     """The detector's output filter: keep candidates above `confidence` whose class has a role.
 
     Shared by RFDETRDetector.predict and by anything replaying raw candidates from a cache,
-    so the confidence cut and the referee drop live in one place.
+    so the confidence cut and the role filter live in one place.
     """
     records: list[Detection] = []
     for box, score, class_id in zip(boxes_ltwh, scores, class_ids):
-        role = CLASS_ID_TO_ROLE.get(int(class_id))
+        role = class_id_to_role.get(int(class_id))
         if role is not None and score > confidence:
             records.append(Detection(role, tuple(float(v) for v in box), float(score), int(class_id)))
     return records

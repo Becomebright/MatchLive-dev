@@ -21,7 +21,7 @@ Changed from v2:
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from typing import Any
+from typing import Any, Collection, Mapping
 
 import numpy as np
 
@@ -45,7 +45,9 @@ def _to_supervision(detections: list[Detection]):
 
 
 class PlayerTracker:
-    def __init__(self, config: dict[str, Any], frame_rate: float):
+    def __init__(self, config: dict[str, Any], frame_rate: float, *,
+                 roles: Collection[str] = ("player", "goalkeeper"),
+                 class_id_to_role: Mapping[int, str] = CLASS_ID_TO_ROLE):
         from trackers import BoTSORTTracker, ByteTrackTracker
         # `config` is the perception.tracking section of the YAML config.
         tracker_class = {"botsort": BoTSORTTracker, "bytetrack": ByteTrackTracker}[config["algorithm"]]
@@ -53,6 +55,8 @@ class PlayerTracker:
         # `frame` is only used by BoT-SORT's camera-motion compensation; ByteTrack warns
         # if it is given one.
         self.uses_frame = config["algorithm"] == "botsort"
+        self.roles = tuple(roles)
+        self.class_id_to_role = class_id_to_role
         # Per track id (within the current shot): the roles of the detections it matched.
         self.role_votes: dict[int, Counter] = defaultdict(Counter)
         self.shot_id: int | None = None
@@ -65,8 +69,8 @@ class PlayerTracker:
             self.role_votes.clear()
             self.shot_id = shot_id
 
-        people = _to_supervision([d for d in detections if d.role in ("player", "goalkeeper")])
-        tracked = self.tracker.update(people, frame) if self.uses_frame else self.tracker.update(people)
+        selected = _to_supervision([d for d in detections if d.role in self.roles])
+        tracked = self.tracker.update(selected, frame) if self.uses_frame else self.tracker.update(selected)
         tracks: list[Track] = []
         for bbox, score, class_id, track_id in zip(tracked.xyxy, tracked.confidence,
                                                    tracked.class_id, tracked.tracker_id):
@@ -75,7 +79,7 @@ class PlayerTracker:
             if int(track_id) == -1:
                 continue
             votes = self.role_votes[int(track_id)]
-            votes[CLASS_ID_TO_ROLE[int(class_id)]] += 1
+            votes[self.class_id_to_role[int(class_id)]] += 1
             x1, y1, x2, y2 = (float(v) for v in bbox.tolist())
             tracks.append(Track(
                 shot_id=shot_id,
