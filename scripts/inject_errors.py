@@ -197,8 +197,10 @@ def main():
         if not (out_dir / "trial.json").exists():
             continue
         corrupted = len(json.loads((out_dir / "trial.json").read_text())["corrupted"])
-        mem = MatchMemory(match.prematch["players"], log_path=out_dir / "ops.jsonl", cascade=config["loop"]["cascade"])
-        ref = MatchMemory(match.prematch["players"], log_path=config["paths"]["outputs"] / "live" / name / "full" / "ops.jsonl")
+        mem = MatchMemory(match.prematch["players"], log_path=out_dir / "ops.jsonl", cascade=config["loop"]["cascade"],
+                          read_only=True)
+        ref = MatchMemory(match.prematch["players"], log_path=config["paths"]["outputs"] / "live" / name / "full" / "ops.jsonl",
+                          read_only=True)
         got, base_got = recovery(mem, trial, half_ends, horizon), recovery(ref, trial, half_ends, horizon)
         fmt = lambda x: "-" if x is None else f"{x:.0f}"
         print(f"{name.split()[-1]:10s} {trial['id']:22s} {corrupted:9d} {fmt(got['right_after']):>16s} "

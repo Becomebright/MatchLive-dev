@@ -22,7 +22,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import pickle
 import re
 import tempfile
 import time
@@ -34,6 +33,7 @@ from matchlive.app.qa import (BLIND_INSTRUCTIONS, EVENTS_INSTRUCTIONS, VIDEO_INS
                              QAAgent, events_tools_instructions, question_text)
 from matchlive.common.api import APIClient, NoAPIKey
 from matchlive.common.benchmark import load_questions
+from matchlive.common.cache import load_perceived
 from matchlive.common.config import REPO_ROOT, load_config, run_overrides
 from matchlive.common.match import Match
 from matchlive.events.analyzer import clock
@@ -90,13 +90,12 @@ def main():
     out_path = config["paths"]["outputs"] / "qa" / args.match / args.run / f"{name}.jsonl"
     if out_path.exists():
         raise FileExistsError(f"result already exists; use a new --tag: {out_path}")
-    # Read from a copy of the complete lines: the live run may still be appending to the log.
-    lines = open(run_dir / "ops.jsonl").read().split("\n")[:-1]
-    snapshot = Path(tempfile.mkdtemp()) / "ops.jsonl"
-    snapshot.write_text("".join(line + "\n" for line in lines))
-    mem = MatchMemory(match.prematch["players"], log_path=snapshot, cascade=config["loop"]["cascade"])
-    perceived = {h: pickle.load(open(run_dir / f"perceived_half{h}.pkl", "rb"))
-                 for h in (1, 2) if (run_dir / f"perceived_half{h}.pkl").exists()}
+    # Read-only: the run's log is never opened for writing, and a line the live run is still
+    # appending is left out.
+    mem = MatchMemory(match.prematch["players"], log_path=run_dir / "ops.jsonl", cascade=config["loop"]["cascade"],
+                      read_only=True)
+    perceived = {h: load_perceived(run_dir / f"perceived_half{h}.json")
+                 for h in (1, 2) if (run_dir / f"perceived_half{h}.json").exists()}
     sources = {f"obs:{r['call_id']}#{i}": {"window": r["window"], "candidate": c}
                for r in map(json.loads, open(run_dir / "windows.jsonl")) for i, c in enumerate(r.get("candidates", []))}
     tools = QATools(config, match, mem, perceived, sources)

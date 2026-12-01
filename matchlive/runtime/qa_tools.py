@@ -19,12 +19,13 @@ import cv2
 import numpy as np
 
 from matchlive.arbiter.agent import Evidence
-from matchlive.common.match import Match
+from matchlive.common.match import Match, frame_index, video_id
 from matchlive.common.types import Track
 from matchlive.events.analyzer import clock, labelled_frames
 from matchlive.events.windows import fixed_windows
 from matchlive.memory.store import MatchMemory
 from matchlive.memory.types import Event, Time
+from matchlive.perception.visualization import to_jpeg
 
 
 class QATools:
@@ -103,12 +104,12 @@ class QATools:
         player labels, no identities. ["Frame k (clock)", JPEG, ...]."""
         half, end = now
         seconds = sorted(s for s in self.perceived[half] if end - self.cfg["current_view"] <= s <= end)
+        fps, frames = self._read(half, seconds[-self.cfg["max_frames"]:])
         parts: list[str | bytes] = []
-        for k, (second, image) in enumerate(self._read(half, seconds[-self.cfg["max_frames"]:]), start=1):
+        for k, (second, image) in enumerate(frames, start=1):
             # The size and quality the labelled frames are shown at (events.analyzer.labelled_frames).
-            ok, jpg = cv2.imencode(".jpg", cv2.resize(image, (960, 540), interpolation=cv2.INTER_AREA),
-                                   [cv2.IMWRITE_JPEG_QUALITY, 80])
-            parts += [f"Frame {k} (half {half}, {clock(second)})", jpg.tobytes()]
+            key = {"video": video_id(self.match, half), "frame": frame_index(second, fps)}
+            parts += [f"Frame {k} (half {half}, {clock(second)})", to_jpeg(image, key)]
         return parts
 
     # ---- memory ----
@@ -208,10 +209,9 @@ class QATools:
             h = int(args["half"])
             lo, hi = float(args.get("start", 0)), float(args.get("end", 1e9))
             events = [r for r in events if r["half"] == h and lo <= r["second"] <= hi]
+        # Every one of them: a count over a long span (the second half's shots) needs them all.
         lines = [self._line(r) for r in events]
-        cut = 80
-        head = f"{len(lines)} events" + (f" (the last {cut} shown)" if len(lines) > cut else "")
-        return Evidence(head + ":\n" + ("\n".join(lines[-cut:]) or "(none)"))
+        return Evidence(f"{len(lines)} events:\n" + ("\n".join(lines) or "(none)"))
 
     def _player(self, now: Time, name: str) -> Evidence:
         ids = self._find(name)
@@ -280,29 +280,31 @@ class QATools:
             return Evidence("error: no frames in that span")
         n = self.cfg["max_frames"]
         seconds = [seconds[i] for i in np.linspace(0, len(seconds) - 1, min(n, len(seconds))).round().astype(int)]
-        frames, known = self._read(half, seconds), {}
+        (fps, frames), known = self._read(half, seconds), {}
         track_players = self.mem.at(now).mem.track_players()
         for s, _ in frames:
             tracks, carrier, numbers, shot = perceived[s]
             known[s] = ([self._as_known(half, s, tr, now, track_players) for tr in tracks], carrier, numbers, shot)
-        block, parts, _ = labelled_frames(frames, known, self.prematch, False)
+        block, parts, _ = labelled_frames(frames, known, self.prematch, False,
+                                          {"video": video_id(self.match, half), "fps": fps})
         return Evidence(f"{len(frames)} frames of half {half}, {clock(frames[0][0])}-{clock(frames[-1][0])}; "
                         f"player IDs are local to these frames.\n{block}",
                         [p for p in parts if isinstance(p, bytes)], seconds=[s for s, _ in frames])
 
-    def _read(self, half: int, seconds: list[float]) -> list[tuple[float, np.ndarray]]:
-        """The video frames at `seconds` of `half` (duplicates once; unreadable ones skipped)."""
+    def _read(self, half: int, seconds: list[float]) -> tuple[float, list[tuple[float, np.ndarray]]]:
+        """(the video's frame rate, the video frames at `seconds` of `half`: duplicates once,
+        unreadable ones skipped)."""
         cap = cv2.VideoCapture(str(self.match.video_path(half)))
         fps = cap.get(cv2.CAP_PROP_FPS)
         frames = []
         for s in dict.fromkeys(seconds):
             # Never round a bounded request into a future frame.
-            cap.set(cv2.CAP_PROP_POS_FRAMES, max(0, int(s * fps)))
+            cap.set(cv2.CAP_PROP_POS_FRAMES, frame_index(s, fps))
             ok, image = cap.read()
             if ok:
                 frames.append((s, image))
         cap.release()
-        return frames
+        return fps, frames
 
     def _known(self, half: int, s: float) -> float:
         """When the identity of the frame at `s` is known: the end of the last window holding it."""

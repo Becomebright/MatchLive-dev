@@ -40,7 +40,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import pickle
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
@@ -48,6 +47,7 @@ from typing import Any
 import numpy as np
 
 from ground_truth import ground_truth, lineups, score   # scripts/ground_truth.py
+from matchlive.common.cache import load_perceived
 from matchlive.common.config import load_config, run_overrides
 from matchlive.common.match import Match
 from matchlive.memory.store import MatchMemory
@@ -202,10 +202,10 @@ def evaluate(config: dict[str, Any], match: Match, run_dir: Path) -> dict[str, A
     # 5b. Per sampled frame: coverage, and identities naming a player who is not on the pitch.
     frames = Counter()
     for h in (1, 2):
-        path = run_dir / f"perceived_half{h}.pkl"
+        path = run_dir / f"perceived_half{h}.json"
         if not path.exists():
             continue
-        perceived = pickle.load(open(path, "rb"))
+        perceived = load_perceived(path)
         for s in sorted(perceived):
             on = lineups(match, truth, (h, s))
             on = on["home"] | on["away"]

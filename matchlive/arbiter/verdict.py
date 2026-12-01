@@ -34,14 +34,19 @@ so a later verdict overturns this one by rejecting that id (DESIGN.md §5.2).
 
 The verdict is all or nothing: if any write fails a check it is void, nothing is written and
 the case stays open (its members stay pending). The checks:
-  - every write cites evidence the tools actually returned for this case;
+  - every write cites evidence the tools actually returned for this case, and no tool error;
   - it names things that exist (entries, observations, tracks, roster players);
   - it does not look into the future (an added event happened by the time the case opened);
-  - it breaks no hard constraint (one player on two tracks seen in the same frame).
+  - it breaks no hard constraint (one player on two tracks seen in the same frame — whether the
+    other track is a confirmed identity or one this verdict names too).
+The verdict is the model's JSON, so every field is type-checked before it is looked up: a
+malformed one (an id given as a list, a track of the wrong shape) voids the verdict, never raises,
+and never leaves it half-written: every check runs before the first write.
 """
 
 from __future__ import annotations
 
+import math
 from collections import defaultdict
 from typing import Any, Callable, Iterable, Mapping
 
@@ -52,14 +57,43 @@ from matchlive.memory.types import EVENT_TYPES, Event, Identity, Justification, 
 
 def apply_verdict(mem: MatchMemory, t_known: Time, case_id: str, verdict: Mapping[str, Any],
                   evidence_ids: Iterable[str], t_bound: Time, live_margin: Mapping[str, float],
-                  track_exists: Callable[[tuple], bool], cooccur: Callable[[tuple, tuple], bool]) -> str | None:
+                  track_exists: Callable[[tuple], bool], cooccur: Callable[[tuple, tuple], bool],
+                  errors: Iterable[str] = ()) -> str | None:
     """Check `verdict` and, if it passes, write it at `t_known` and close the case. Returns
     None when applied, else why it was void. `t_bound` is what was known when the case
     opened; `live_margin` is events.live_margin (an added event's interval, per type, as for a
     live sighting); `track_exists` / `cooccur` answer from the perception cache (a track seen
-    up to t_bound; two tracks sharing a frame)."""
-    evidence_ids = set(evidence_ids)
-    actions = verdict.get("actions")
+    up to t_bound; two tracks sharing a frame); `errors` are the evidence ids that came back
+    as a tool error (agent.Decision.errors).
+
+    All checks run before anything is written, and only read memory: a verdict that fails one,
+    or so malformed that checking it raises, is void and leaves memory untouched. The writes
+    that follow are memory's own ops on checked values; an error there is a bug, and raises."""
+    try:
+        writes = _check(mem, case_id, verdict, set(evidence_ids), t_bound, live_margin, track_exists, cooccur,
+                        set(errors))
+    except (KeyError, TypeError, ValueError, AttributeError, IndexError, OverflowError) as e:
+        return f"malformed verdict ({type(e).__name__}: {str(e)[:200]})"
+    if isinstance(writes, str):
+        return writes
+    obs = f"verdict:{case_id}"
+    for op, x in writes:
+        if op == "support":
+            entry_id, parts = x
+            mem.add_justification(t_known, entry_id, Justification(obs, "verdict", True, parts))
+        elif op == "reject":
+            mem.reject_observation(t_known, x)
+        else:
+            mem.add_entry(t_known, x, Justification(obs, "verdict", True))
+    mem.close_case(t_known, case_id, {"summary": verdict.get("summary", ""), "actions": verdict["actions"]})
+    return None
+
+
+def _check(mem: MatchMemory, case_id: str, verdict: Mapping[str, Any], evidence_ids: set[str], t_bound: Time,
+           live_margin: Mapping[str, float], track_exists: Callable[[tuple], bool],
+           cooccur: Callable[[tuple, tuple], bool], errors: set[str]) -> str | list[tuple[str, Any]]:
+    """apply_verdict's checks, reading memory only: why the verdict is void, or the writes it makes."""
+    actions = verdict.get("actions") if isinstance(verdict, Mapping) else None
     if not isinstance(actions, list):
         return "no action list"
     # Observations a verdict may reject: those memory cites, and the case's own (e.g. the
@@ -74,47 +108,51 @@ def apply_verdict(mem: MatchMemory, t_known: Time, case_id: str, verdict: Mappin
     # Step-1 matching candidates for added events: everything standing outside this case, except
     # entries this verdict takes down (every observation behind them rejected) — rejecting an
     # event and adding it again corrects what it says (e.g. names both players of a substitution).
-    rejects = {a.get("observation") for a in actions if isinstance(a, dict) and a.get("op") == "reject"}
+    rejects = {a.get("observation") for a in actions if isinstance(a, dict) and a.get("op") == "reject"
+               and isinstance(a.get("observation"), str)}
     outside = [(eid, e) for eid, e in live_events(mem) if eid not in case.members
                and not all(j.obs_id in rejects for _, j in mem.justifications[eid])]
     # Tracks this verdict identifies: an added event whose participants are all named (a player,
     # or a track identified here) says who took part, which a matching entry may not.
-    named_tracks = {tuple(int(x) for x in a["track"]) for a in actions if isinstance(a, dict)
-                    and a.get("op") == "identity" and isinstance(a.get("track"), list)
-                    and all(isinstance(x, (int, float)) or str(x).isdigit() for x in a["track"])}
+    named_tracks = {key for a in actions if isinstance(a, dict) and a.get("op") == "identity"
+                    and (key := _track_key(a.get("track"))) is not None}
 
+    named = defaultdict(list)          # player -> the tracks this verdict says are him
     writes = []
     for a in actions:
         op = a.get("op") if isinstance(a, dict) else None
         ev = a.get("evidence") if isinstance(a, dict) else None
-        if not isinstance(ev, list) or not ev or not set(ev) <= evidence_ids:
+        if not isinstance(ev, list) or not ev or not all(isinstance(x, str) for x in ev) or not set(ev) <= evidence_ids:
             return f"{op}: cites no evidence returned for this case"
+        if set(ev) & errors:
+            # A tool error shows nothing: citing it backs the write with nothing.
+            return f"{op}: cites {', '.join(sorted(set(ev) & errors))}, which returned an error, not evidence"
         if op == "support":
-            if a.get("entry") not in mem.entries:
+            if not isinstance(a.get("entry"), str) or a["entry"] not in mem.entries:
                 return f"support: unknown entry {a.get('entry')!r}"
             writes.append(("support", (a["entry"], ())))
             e = mem.entries[a["entry"]]
             if isinstance(e, Identity):
+                if any(other != e.track_key and cooccur(e.track_key, other) for other in named[e.player_id]):
+                    return "support: player already on another track in the same frame"
                 writes += others_on_track(mem, e.track_key, e.player_id)
+                named[e.player_id].append(e.track_key)
         elif op == "reject":
-            if a.get("observation") not in cited:
+            if not isinstance(a.get("observation"), str) or a["observation"] not in cited:
                 return f"reject: unknown observation {a.get('observation')!r}"
             writes.append(("reject", a["observation"]))
         elif op == "add_event":
-            if a.get("type") not in EVENT_TYPES or a.get("team") not in ("home", "away", None):
+            if not isinstance(a.get("type"), str) or a["type"] not in EVENT_TYPES \
+                    or a.get("team") not in ("home", "away", None):
                 return "add_event: bad type or team"
             try:
                 when = (int(a["half"]), float(a["second"]))
-                # A participant is a track, or a roster player named directly (e.g. both sides
-                # of a substitution nobody saw).
-                parts = tuple(Participant(str(p["role"]), track_key=tuple(int(x) for x in p["track"]))
-                              if "track" in p else Participant(str(p["role"]), player_id=str(p["player"]))
-                              for p in a.get("participants") or [])
-            except (KeyError, TypeError, ValueError):
+                parts = tuple(_participant(p) for p in a.get("participants") or [])
+            except (KeyError, TypeError, ValueError, OverflowError):
                 return "add_event: bad time or participants"
-            if when > t_bound or when[1] < 0:
+            if when > t_bound or when[0] < 1 or not 0 <= when[1] < math.inf:
                 return "add_event: not a time known when the case opened"
-            if any(p.track_key is not None and not track_exists(p.track_key) for p in parts):
+            if any(p.track_key is not None and (len(p.track_key) != 3 or not track_exists(p.track_key)) for p in parts):
                 return "add_event: unknown track"
             if any(p.player_id is not None and p.player_id not in mem.roster for p in parts):
                 return "add_event: unknown player"
@@ -140,31 +178,45 @@ def apply_verdict(mem: MatchMemory, t_known: Time, case_id: str, verdict: Mappin
                 # Supporting an entry, the verdict's participants join it like any agreeing claim's.
                 writes.append(("support", (same[0], parts)) if same else ("add_event", event))
         elif op == "identity":
-            try:
-                key, player = tuple(int(x) for x in a["track"]), str(a["player"])
-            except (KeyError, TypeError, ValueError):
+            key = _track_key(a.get("track"))
+            if key is None or "player" not in a:
                 return "identity: bad track or player"
+            player = str(a["player"])
             if player not in mem.roster or len(key) != 3 or not track_exists(key):
                 return "identity: unknown player or track"
-            # Hard constraint: one player cannot be two tracks in the same frame.
-            if any(other != key and cooccur(key, other) for other in confirmed_tracks.get(player, [])):
+            # Hard constraint: one player cannot be two tracks in the same frame — a confirmed one, or
+            # one this verdict names too.
+            if any(other != key and cooccur(key, other) for other in confirmed_tracks.get(player, []) + named[player]):
                 return "identity: player already on another track in the same frame"
             writes.append(("identity", Identity(key, player)))
             writes += others_on_track(mem, key, player)
+            named[player].append(key)
         else:
             return f"unknown op {op!r}"
+    return writes
 
-    obs = f"verdict:{case_id}"
-    for op, x in writes:
-        if op == "support":
-            entry_id, parts = x
-            mem.add_justification(t_known, entry_id, Justification(obs, "verdict", True, parts))
-        elif op == "reject":
-            mem.reject_observation(t_known, x)
-        else:
-            mem.add_entry(t_known, x, Justification(obs, "verdict", True))
-    mem.close_case(t_known, case_id, {"summary": verdict.get("summary", ""), "actions": actions})
-    return None
+
+def _track_key(track: Any) -> tuple | None:
+    """A track [half, shot, track] as the arbiter wrote it, as ints; None if it is not a list of numbers."""
+    if not isinstance(track, list):
+        return None
+    try:
+        return tuple(int(x) for x in track)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _participant(p: Any) -> Participant:
+    """An added event's participant: a track, or a roster player named directly (e.g. both sides
+    of a substitution nobody saw). Raises KeyError / TypeError if it is neither."""
+    if not isinstance(p, dict):
+        raise TypeError(f"participant {p!r} is not an object")
+    if "track" in p:
+        key = _track_key(p["track"])
+        if key is None:
+            raise TypeError(f"bad track {p['track']!r}")
+        return Participant(str(p["role"]), track_key=key)
+    return Participant(str(p["role"]), player_id=str(p["player"]))
 
 
 def others_on_track(mem: MatchMemory, key: tuple, player: str) -> list[tuple[str, str]]:

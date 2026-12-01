@@ -18,7 +18,7 @@ import cv2
 import numpy as np
 
 from matchlive.common.cache import ROLE_CODE, cache_path, iter_frames, save_perception
-from matchlive.common.match import Match
+from matchlive.common.match import Match, frame_index, video_id
 from matchlive.common.types import Detection, Track
 from matchlive.memory.store import MatchMemory
 from matchlive.perception.detection import RFDETRDetector, to_detections
@@ -62,8 +62,10 @@ class MatchRunner:
                 frame_idx += 1
 
         arrays, timing = self.perceive(frames(), fps)
+        # The execution providers the sessions actually got (an unavailable one is skipped), for the record.
         meta = {"match": match.name, "half": half, "fps": fps, "start_frame": start_frame,
-                "n_frames": len(arrays["shot_id"]), **timing}
+                "n_frames": len(arrays["shot_id"]), **timing,
+                "providers": {"detection": list(self.detector.providers), "jersey": list(self.jersey.providers)}}
         save_perception(path, arrays, meta)
         return path
 
@@ -181,7 +183,7 @@ def run_live(config: dict[str, Any], match: Match, out_dir: Path, client, corrup
     Writes to `out_dir`: ops.jsonl (the memory log — everything the QA reads), windows.jsonl
     (each window's call and candidates; a re-check's row has "recheck": <entry id> and "of":
     the sighting it re-checks), cases.json (each arbitrated case), and
-    perceived_half<h>.pkl (second -> the frame as the analyzer was told about it, at the
+    perceived_half<h>.json (second -> the frame as the analyzer was told about it, at the
     sampled seconds, for the QA's current view; a second in two windows as the later one saw
     it, which is known only from that window's end). Returns memory.
 
@@ -192,13 +194,11 @@ def run_live(config: dict[str, Any], match: Match, out_dir: Path, client, corrup
     import heapq
     import itertools
     import json
-    import pickle
-
     from matchlive.arbiter.agent import Arbiter, Decision, build_packet
     from matchlive.arbiter.prefetch import plan_evidence
     from matchlive.arbiter.verdict import apply_verdict, reject_newest
     from matchlive.common.api import NoAPIKey
-    from matchlive.common.cache import load_perception
+    from matchlive.common.cache import load_perception, save_perceived
     from matchlive.events.analyzer import Candidate, build_request, parse_candidates
     from matchlive.events.consistency import ConsistencyChecker
     from matchlive.events.windows import fixed_windows
@@ -210,7 +210,7 @@ def run_live(config: dict[str, Any], match: Match, out_dir: Path, client, corrup
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "ops.jsonl").unlink(missing_ok=True)
     mem = MatchMemory(prematch["players"], log_path=out_dir / "ops.jsonl", cascade=loop["cascade"])
-    checker = ConsistencyChecker(config)
+    checker = ConsistencyChecker(config, prematch.get("substitution_limit"))
     tools = EvidenceTools(config, match)
     arbiter = Arbiter(config["arbiter"], lambda parts: client.generate(parts, json_output=True))
     squad = roster_index(prematch["players"])
@@ -230,20 +230,21 @@ def run_live(config: dict[str, Any], match: Match, out_dir: Path, client, corrup
 
     def arbitrate(case, t, opened=None, void=None):
         """Send `case` to the arbiter at match time t. `void` is why its previous verdict was void:
-        the arbiter is told and rules once more (DESIGN.md §6.6). `opened` is when the case opened.
-        There is no deadline: a valid verdict takes effect when it arrives, however late."""
+        the arbiter is told and rules once more (DESIGN.md §6.6). `opened` is when the case opened:
+        a retry sees the case as it stood then, like the first try — no frame, track or entry from
+        later. There is no deadline: a valid verdict takes effect when it arrives, however late."""
         if not loop["arbiter"]:
             reject_newest(mem, t, case.case_id)
             return
         opened = opened or t
-        packet = build_packet(mem, case, t, sources, prematch, config["arbiter"]["context"])
+        packet = build_packet(mem, case, opened, sources, prematch, config["arbiter"]["context"])
         if void:
             packet += (f"\n\nYour previous verdict on this case was void: {void}. Rule again; every write must cite "
                        "evidence ids returned by the tools in this investigation.")
-        initial = [tools.call(mem, t, req["tool"], req["args"], frame_limit=req.get("frame_limit"))
-                   for req in plan_evidence(mem, case.case_id, sources, t)] if config["arbiter"].get("prefetch") else ()
+        initial = [tools.call(mem, opened, req["tool"], req["args"], frame_limit=req.get("frame_limit"))
+                   for req in plan_evidence(mem, case.case_id, sources, opened)] if config["arbiter"].get("prefetch") else ()
         try:
-            decision = arbiter.decide(packet, lambda tool, args: tools.call(mem, t, tool, args),
+            decision = arbiter.decide(packet, lambda tool, args: tools.call(mem, opened, tool, args),
                                       initial_evidence=initial)
         except NoAPIKey:
             raise
@@ -263,7 +264,7 @@ def run_live(config: dict[str, Any], match: Match, out_dir: Path, client, corrup
                 heapq.heappush(queue, ((t[0], t[1] + decision.latency), next(order), "retry",
                                        (case, opened, decision.note)))
             return
-        heapq.heappush(queue, ((t[0], t[1] + decision.latency), next(order), "verdict", (record, decision, t)))
+        heapq.heappush(queue, ((t[0], t[1] + decision.latency), next(order), "verdict", (record, decision, opened)))
 
     def settle(t):
         # Event-level conflicts go to the arbiter at once (k = 1, DESIGN.md §6.4); perception
@@ -281,10 +282,12 @@ def run_live(config: dict[str, Any], match: Match, out_dir: Path, client, corrup
             if kind == "verdict":
                 record, decision, t_bound = payload
                 if mem.cases[record["case"]].status == "open":
+                    # A malformed verdict (cached too) comes back void, memory untouched; only a
+                    # bug in writing a checked one raises, and that must stop the run.
                     record["void"] = apply_verdict(
                         mem, when, record["case"], decision.verdict, decision.evidence_ids, t_bound,
                         ev["live_margin"], lambda key: len(tools.track_frames(key, t_bound)) > 0,
-                        lambda a, b: tools.cooccur(a, b, t_bound))
+                        lambda a, b: tools.cooccur(a, b, t_bound), errors=decision.errors)
                     if record["void"] and not record["retry"]:
                         # A void verdict leaves the case open and its members pending for good;
                         # the arbiter gets one more try, told why (DESIGN.md §6.6).
@@ -352,7 +355,8 @@ def run_live(config: dict[str, Any], match: Match, out_dir: Path, client, corrup
         h = halves[half]
         shown = [(s, h["images"][s]) for s in h["grid"] if window[0] <= s < window[1] and s in h["images"]]
         request = build_request(half, window, shown, h["perceived"], prematch, ev["sample_fps"],
-                                config["perception"]["inject"], ev["ask_confidence"])
+                                config["perception"]["inject"], ev["ask_confidence"],
+                                {"video": video_id(match, half), "fps": h["fps"]})
         # The player behind each track as last seen in the window — what the model was told.
         players_of = {(half, *tr.key): tr.player_id for s, _ in shown for tr in h["perceived"][s][0]}
         try:
@@ -362,8 +366,13 @@ def run_live(config: dict[str, Any], match: Match, out_dir: Path, client, corrup
         except Exception as e:  # noqa: BLE001 — out of retries: live, this call is simply lost
             r = {"half": half, "window": window, **extra, "error": f"{type(e).__name__}: {e}"}
         else:
-            cands = [{**c.__dict__, "players": [players_of.get(key) for _, key in c.participants]}
-                     for c in parse_candidates(result.text, request)]
+            try:
+                parsed = parse_candidates(result.text, request)
+            except Exception as e:  # noqa: BLE001 — a malformed answer (cached too) is no candidates, not a crash
+                print(f"  warning: {half}H {window[0]:.0f}-{window[1]:.0f}s: malformed analyzer answer, no candidates "
+                      f"({type(e).__name__}: {str(e)[:200]})", flush=True)
+                parsed = []
+            cands = [{**c.__dict__, "players": [players_of.get(key) for _, key in c.participants]} for c in parsed]
             if corrupt is not None:
                 cands = corrupt(half, window, cands)
             r = {"half": half, "window": window, "call_id": result.call_id, "model": result.model,
@@ -408,7 +417,7 @@ def run_live(config: dict[str, Any], match: Match, out_dir: Path, client, corrup
         step = 1 / ev["sample_fps"]
         grid = [k * step for k in range(int(duration / step) + 1)]
         # Select the source frame at or before each requested time.
-        wanted = {max(0, int(s * fps)): s for s in grid}
+        wanted = {frame_index(s, fps): s for s in grid}
         resolver = IdentityResolver(config["perception"]["identity"], kit_lab(prematch["jersey_colors"]))
         cap = cv2.VideoCapture(str(match.video_path(half)))
         video = {"pos": 0}
@@ -418,7 +427,8 @@ def run_live(config: dict[str, Any], match: Match, out_dir: Path, client, corrup
         reads_seen: set[str] = set()
         roster, confirmed, version = squad, {}, None
         # "seen": the end of the last window closed, up to which the frames have their identities.
-        halves[half] = {"images": images, "perceived": perceived, "grid": grid, "windows": set(windows), "seen": 0.0}
+        halves[half] = {"images": images, "perceived": perceived, "grid": grid, "windows": set(windows), "seen": 0.0,
+                        "fps": fps}
         after.update({(half, a): (half, b) for a, b in zip(windows, windows[1:])})
 
         def fire(window):
@@ -428,7 +438,7 @@ def run_live(config: dict[str, Any], match: Match, out_dir: Path, client, corrup
             advance(t)
             checker.tick(mem, t)
             settle(t)
-            while video["pos"] <= int(round(window[1] * fps)):
+            while video["pos"] <= frame_index(window[1], fps):
                 if not cap.grab():
                     break
                 if video["pos"] in wanted:
@@ -444,7 +454,7 @@ def run_live(config: dict[str, Any], match: Match, out_dir: Path, client, corrup
             for s in [s for s in images if window[0] <= s < window[1]]:
                 tracks, jersey, det = raw.get(s, ([], np.zeros((0, 2)), np.zeros((0, 6))))
                 perceived[s] = frame_view(config, resolver.resolve(tracks, roster, confirmed), jersey, det,
-                                          int(arrays["shot_id"][max(0, int(s * fps))]))
+                                          int(arrays["shot_id"][frame_index(s, fps)]))
             halves[half]["seen"] = window[1]
             r = analyze(half, window)
             if "error" in r:
@@ -508,8 +518,7 @@ def run_live(config: dict[str, Any], match: Match, out_dir: Path, client, corrup
             advance((half, float("inf")))
             images.clear()
             del halves[half]
-        with open(out_dir / f"perceived_half{half}.pkl", "wb") as f:
-            pickle.dump(perceived, f)
+        save_perceived(out_dir / f"perceived_half{half}.json", perceived)
 
     # After the final whistle (or at `until`): the last answers and verdicts land.
     advance((3, 0.0) if until is None else until)
@@ -557,24 +566,25 @@ def run_commentary(config: dict[str, Any], match: Match, run_dir: Path, client,
     """
     import copy
     import json
-    import pickle
     from concurrent.futures import ThreadPoolExecutor
 
     from matchlive.app.commentary import Commentator, CommentaryPolicy, speaking_time
     from matchlive.app.tts import NoVoice, Voice
     from matchlive.common.api import APIClient, NoAPIKey
+    from matchlive.common.cache import load_perceived
     from matchlive.events.analyzer import clock
     from matchlive.runtime.qa_tools import QATools
 
     cfg = config["commentary"]
     delay, segment = cfg["output_delay"], cfg["segment"]
-    mem = MatchMemory(match.prematch["players"], log_path=run_dir / "ops.jsonl", cascade=config["loop"]["cascade"])
+    mem = MatchMemory(match.prematch["players"], log_path=run_dir / "ops.jsonl", cascade=config["loop"]["cascade"],
+                      read_only=True)
     windows = [json.loads(line) for line in open(run_dir / "windows.jsonl")]
     sources = {f"obs:{w['call_id']}#{i}": {"window": w["window"], "candidate": c}
                for w in windows for i, c in enumerate(w.get("candidates", []))}
     half_end = {h: max(w["window"][1] for w in windows if w["half"] == h) for h in (1, 2)}
     # The frames of a stretch, labelled as the QA's current view is: every sampled frame.
-    perceived = {h: pickle.load(open(run_dir / f"perceived_half{h}.pkl", "rb")) for h in (1, 2)}
+    perceived = {h: load_perceived(run_dir / f"perceived_half{h}.json") for h in (1, 2)}
     view_config = copy.deepcopy(config)
     view_config["qa"]["max_frames"] = int(segment * config["events"]["sample_fps"]) + 1
     pictures = QATools(view_config, match, mem, perceived, sources)

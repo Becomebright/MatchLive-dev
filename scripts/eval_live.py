@@ -43,7 +43,8 @@ def main():
           f"{np.percentile(lat, 50):.1f} p90 {np.percentile(lat, 90):.1f} max {lat.max():.1f}; "
           f"candidates {len(cands)} ({sum(c['replay'] for c in cands)} flagged replay)")
 
-    mem = MatchMemory(match.prematch["players"], log_path=run_dir / "ops.jsonl", cascade=config["loop"]["cascade"])
+    mem = MatchMemory(match.prematch["players"], log_path=run_dir / "ops.jsonl", cascade=config["loop"]["cascade"],
+                      read_only=True)
     if rechecks:
         seen = sum(any(j.kind == "recheck" for _, j in js) for js in mem.justifications.values())
         print(f"re-checks {len(rechecks)}: saw the entry again {seen}, failed {sum('error' in w for w in rechecks)}")

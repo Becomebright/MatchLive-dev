@@ -14,12 +14,11 @@ from typing import Any, Mapping
 from matchlive.memory.store import MatchMemory
 from matchlive.memory.types import Event, Time
 
+# The constraints whose cases get pre-fetched evidence (consistency opens all three).
 PREFETCH_CONSTRAINTS = frozenset({
     "restart_after_foul",
     "infringement_before_free_kick",
-    "replay_unlocated",
     "ambiguous_match",
-    "recheck_unresolved",
 })
 
 
@@ -56,53 +55,22 @@ def plan_evidence(mem: MatchMemory, case_id: str, sources: Mapping[str, Mapping[
                     and isfinite(second) and 0.0 <= second <= bound:
                 yield float(second), bool(cand.get("replay"))
 
-    if case.constraint == "replay_unlocated":
-        for eid in active:
-            event = past.entries[eid]
-            lo, hi = event.t_interval[0][1], event.t_interval[1][1]
-            replay = next((t for t, is_replay in sightings(eid) if is_replay), None)
-            if replay is None:
-                continue
-            add_span(replay - 5.0, replay + 7.0, "replay_sighting")
-            # A penalty or goal can be the live action behind a replay labelled as a shot.
-            family = {event.type} | ({"goal", "penalty", "shot"} if event.type in {"goal", "penalty", "shot"} else set())
-            alternatives: list[tuple[float, str]] = []
-            for other, e in past.entries.items():
-                if (other in members or not isinstance(e, Event) or e.type not in family
-                        or past.status(other) != "confirmed" or e.t_interval[0][0] != half
-                        or (e.team is not None and event.team is not None and e.team != event.team)):
-                    continue
-                live_times = [t for t, is_replay in sightings(other) if not is_replay and lo <= t < replay]
-                if live_times:
-                    alternatives.append((max(live_times), other))
-            used: list[float] = []
-            for t, _ in sorted(alternatives, reverse=True):
-                if any(abs(t - u) < 6.0 for u in used):
-                    continue
-                used.append(t)
-                add_span(t - 6.0, t + 6.0, "earlier_compatible_live_sighting")
-            if not alternatives:
-                add_span(max(lo, replay - 60.0), replay - 5.0, "earlier_live_search")
-            requests.append({"tool": "list_events",
-                             "args": {"half": half, "start": max(0.0, lo), "end": min(bound, hi)},
-                             "reason": "replay_lookback_memory"})
-    else:
-        for eid in active:
-            live = sorted({t for t, is_replay in sightings(eid) if not is_replay})
-            if not live:
-                continue  # Never invent an action second from an interval midpoint.
-            anchor = live[len(live) // 2]
-            add_span(anchor - 6.0, anchor + 7.0, "reported_live_sighting")
-            if case.constraint == "restart_after_foul":
-                add_span(anchor + 7.0, anchor + 35.0, "possible_restart_early")
-                add_span(anchor + 35.0, anchor + 60.0, "possible_restart_late")
-            elif case.constraint == "infringement_before_free_kick":
-                add_span(anchor - 35.0, anchor - 6.0, "possible_infringement")
-        if ranges:
-            requests.append({"tool": "list_events",
-                             "args": {"half": half, "start": min(r[0] for r in ranges),
-                                      "end": max(r[1] for r in ranges)},
-                             "reason": "nearby_memory"})
+    for eid in active:
+        live = sorted({t for t, is_replay in sightings(eid) if not is_replay})
+        if not live:
+            continue  # Never invent an action second from an interval midpoint.
+        anchor = live[len(live) // 2]
+        add_span(anchor - 6.0, anchor + 7.0, "reported_live_sighting")
+        if case.constraint == "restart_after_foul":
+            add_span(anchor + 7.0, anchor + 35.0, "possible_restart_early")
+            add_span(anchor + 35.0, anchor + 60.0, "possible_restart_late")
+        elif case.constraint == "infringement_before_free_kick":
+            add_span(anchor - 35.0, anchor - 6.0, "possible_infringement")
+    if ranges:
+        requests.append({"tool": "list_events",
+                         "args": {"half": half, "start": min(r[0] for r in ranges),
+                                  "end": max(r[1] for r in ranges)},
+                         "reason": "nearby_memory"})
 
     return requests + [
         {"tool": "get_frames", "args": {"half": half, "start": a, "end": b},

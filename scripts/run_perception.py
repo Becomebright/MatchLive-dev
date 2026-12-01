@@ -10,7 +10,7 @@ import argparse
 
 from matchlive.common.cache import load_perception
 from matchlive.common.config import load_config
-from matchlive.common.match import Match
+from matchlive.common.match import Match, frame_index
 from matchlive.runtime.runner import MatchRunner
 
 
@@ -26,7 +26,7 @@ def main():
     config = load_config(args.config)
     match = Match(config, args.match)
     # Our videos are 25 fps (DESIGN.md §4); the runner reads the real rate from the video.
-    start_frame = int(round(args.start * 25))
+    start_frame = frame_index(args.start, 25)
     n_frames = None if args.seconds is None else int(round(args.seconds * 25))
     path = MatchRunner(config).run_perception(match, args.half, start_frame, n_frames)
 

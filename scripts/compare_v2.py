@@ -28,7 +28,7 @@ import numpy as np
 from export_jersey_onnx import remap_state_dict   # sibling script (scripts/ is on sys.path)
 from matchlive.common.cache import cache_path, iter_frames, load_perception
 from matchlive.common.config import load_config
-from matchlive.common.match import Match
+from matchlive.common.match import Match, frame_index
 from matchlive.perception.detection import session_providers, to_detections
 from matchlive.perception.identity import IdentityResolver, kit_bgr, kit_lab, roster_index
 from matchlive.perception.tracking import select_ball
@@ -89,7 +89,7 @@ def main():
     out_dir.mkdir(parents=True, exist_ok=True)
     samples = []
     for name, start, seconds in SEGMENTS:
-        first, begin, end = (int(round(s * fps)) for s in (start - args.warmup, start, start + seconds))
+        first, begin, end = (frame_index(s, fps) for s in (start - args.warmup, start, start + seconds))
         # v2 state and ours both start cold at `first`.
         v2_tracker, v2_resolver = V2Tracker(frame_rate=fps), V2Resolver(metadata, reader)
         resolver = IdentityResolver(config["perception"]["identity"], kit_lab(metadata["jersey_colors"]))

@@ -21,7 +21,8 @@ observation is added as a justification of the other, since two independent sour
 holding only while the entry's own first observation does.
 
 A justification is sufficient (DESIGN.md §6.4) when a second, independent source agrees with
-the entry, or when a re-check of a lone live sighting sees it again (`recheck()`, loop.recheck:
+the entry (only while that source holds too: memory checks it on every read,
+MatchMemory.status), or when a re-check of a lone live sighting sees it again (`recheck()`, loop.recheck:
 the same analyzer on the same footage — not independent, a precision-for-recall trade); a
 single sighting otherwise leaves it pending. Who did it is not part of this: the players
 behind an event come from the Identity entries, which carry their own status.
@@ -58,10 +59,13 @@ PARTNERS = {"foul": (("free_kick", "penalty"), (0, 1), "restart_after_foul"),
 
 
 class ConsistencyChecker:
-    def __init__(self, config: dict[str, Any]):
+    def __init__(self, config: dict[str, Any], substitution_limit: int | None = None):
         # `config` is the whole config: the `consistency` and `events` sections, and the
         # loop.consistency switch (off = the v2 baseline, every candidate confirmed as is).
         self.cfg = config["consistency"]
+        # Substitutions per team: the match's own limit if its metadata.json states one
+        # (Match.prematch), else consistency.substitution_limit; None checks no count.
+        self.substitution_limit = self.cfg["substitution_limit"] if substitution_limit is None else substitution_limit
         self.live_margin = config["events"]["live_margin"]
         self.replay_lookback = config["events"]["replay_lookback"]
         self.enabled = config["loop"]["consistency"]
@@ -159,12 +163,17 @@ class ConsistencyChecker:
             mem.open_case(t_known, [eid, obs_id], "claims_disagree", [obs_id])
 
     def _identity(self, mem: MatchMemory, t_known: Time, key: tuple, player: str) -> None:
+        vote = "vote:" + "/".join(map(str, key)) + ":" + player
+        # A vote the arbiter has ruled out is no claim. With loop.state_to_perception off, identity
+        # keeps voting for that player on the track whatever memory says; writing it again would
+        # give an entry born retracted and a case holding the track's confirmed identity pending.
+        if vote in mem.rejected:
+            return
         claims = [(eid, e) for eid, e in mem.entries.items()
                   if isinstance(e, Identity) and e.track_key == key and mem.status(eid) != "retracted"]
         if any(e.player_id == player for _, e in claims):
             return
-        eid = mem.add_entry(t_known, Identity(key, player),
-                            Justification("vote:" + "/".join(map(str, key)) + ":" + player, "observation", True))
+        eid = mem.add_entry(t_known, Identity(key, player), Justification(vote, "observation", True))
         # The gating baseline and loop.consistency off have no cases: the later claim wins.
         if claims and self.enabled and self.gate is None:
             mem.open_case(t_known, [c for c, _ in claims] + [eid], "claims_disagree")
@@ -197,7 +206,7 @@ class ConsistencyChecker:
                 out, sub = players.get("out"), players.get("in")
                 made = len(before.events(type="substitution", team=e.team, status="confirmed")) if e.team else 0
                 if (out and out not in on_field) or (sub and sub not in bench) \
-                        or made >= self.cfg["substitution_limit"]:
+                        or (self.substitution_limit is not None and made >= self.substitution_limit):
                     mem.open_case(t_known, [eid], "substitution_invalid")
             elif any(p in mem.roster and p not in on_field and p not in bench for p in players.values() if p):
                 # A player who was sent off or substituted is neither on the pitch nor on the

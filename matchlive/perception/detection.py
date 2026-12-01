@@ -13,7 +13,7 @@ import cv2
 import numpy as np
 import onnxruntime as ort
 
-from matchlive.common.cache import _file_id
+from matchlive.common.cache import _file_id, available_providers, effective_backend
 from matchlive.common.types import Detection
 
 # RF-DETR class ids for this soccer model (checkpoint class_names are
@@ -55,10 +55,10 @@ def session_providers(config: dict[str, Any], model: Path, cache_dir: Path, trt_
     """
     # CUDA/cuDNN come from the pip nvidia-* wheels; ORT only finds them after this call.
     ort.preload_dlls()
-    available = set(ort.get_available_providers())
+    # The same resolution the perception cache key is made from (common.cache.perception_key).
     providers: list = []
-    for name in config["providers"]:
-        if name == "tensorrt" and "TensorrtExecutionProvider" in available:
+    for name in effective_backend(config, available_providers())["providers"]:
+        if name == "TensorrtExecutionProvider":
             # ORT's TensorRT EP dlopens libnvinfer* by soname, but the pip tensorrt wheel
             # keeps them in its own package dir, off the loader path. Importing the wheel
             # loads them all, so ORT's later dlopen calls find the loaded copies.
@@ -86,10 +86,8 @@ def session_providers(config: dict[str, Any], model: Path, cache_dir: Path, trt_
                     **(trt_options or {}),
                 },
             ))
-        elif name == "cuda" and "CUDAExecutionProvider" in available:
-            providers.append("CUDAExecutionProvider")
-        elif name == "cpu":
-            providers.append("CPUExecutionProvider")
+        else:
+            providers.append(name)
     return providers
 
 

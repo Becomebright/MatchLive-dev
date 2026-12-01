@@ -224,3 +224,79 @@ def test_baseline_rejects_the_newest_belief():
     assert case.status == "closed" and mem.status("E2") == "retracted"
     # Right here only because the first goal was seen twice; nothing was checked.
     assert mem.at((1, 600)).score == {"home": 1, "away": 0}
+
+
+def test_one_verdict_cannot_put_one_player_on_two_tracks_seen_together():
+    # The hard constraint holds between the writes of one verdict too, not only against the
+    # identities memory has confirmed already.
+    def ruled(actions, cooccur):
+        mem = match_with((130, "goal", "home", 100, "h1"), (150, "goal", "home", 104, "h2"))
+        n_ops = len(mem.ops)
+        case, void = rule(mem, Script({"requests": [{"tool": "jersey_reads", "args": {}}]},
+                                      {"verdict": {"actions": actions}}), cooccur=cooccur)
+        return void, case.status, len(mem.ops) == n_ops
+
+    both = [{"op": "identity", "track": [1, 1, 1], "player": "h3", "evidence": ["ev1"]},
+            {"op": "identity", "track": [1, 1, 2], "player": "h3", "evidence": ["ev1"]}]
+    void, status, unchanged = ruled(both, cooccur=lambda a, b: True)
+    assert void and "same frame" in void and status == "open" and unchanged
+    # Supporting the identity entry of a track (I3: 1/1/2 is h2) counts as naming it.
+    support = [{"op": "identity", "track": [1, 1, 1], "player": "h2", "evidence": ["ev1"]},
+               {"op": "support", "entry": "I3", "evidence": ["ev1"]}]
+    void, status, unchanged = ruled(support, cooccur=lambda a, b: True)
+    assert void and "same frame" in void and unchanged
+    # Two tracks never seen in one frame may well be one player (e.g. before and after a cut).
+    assert ruled(both, cooccur=lambda a, b: False)[0] is None
+
+
+def test_a_tool_error_is_no_evidence():
+    def tools(name, args):
+        return Evidence("error: no track 1/9/9") if args.get("track") == [1, 9, 9] else Evidence(f"{name} {args}")
+
+    def ruled(cites):
+        mem = goal_and_replay()
+        [case] = [c for c in mem.cases.values() if c.status == "open"]
+        decision = Arbiter(CONFIG["arbiter"], Script(
+            {"requests": [{"tool": "get_track_crops", "args": {"track": [1, 9, 9]}},
+                          {"tool": "get_frames", "args": {"half": 1, "start": 90, "end": 140}}]},
+            {"verdict": {"actions": [{"op": "reject", "observation": "obs:call3#0", "evidence": cites}]}})).decide("packet", tools)
+        assert decision.evidence_ids == ["ev1", "ev2"] and decision.errors == ["ev1"]
+        return apply_verdict(mem, (1, 500), case.case_id, decision.verdict, decision.evidence_ids, (1, 400),
+                             CONFIG["events"]["live_margin"], lambda key: True, lambda a, b: False,
+                             errors=decision.errors), case
+
+    void, case = ruled(["ev1"])
+    assert void and "error" in void and case.status == "open"
+    void, case = ruled(["ev2", "ev1"])                    # one error among the citations voids it too
+    assert void and case.status == "open"
+    void, case = ruled(["ev2"])
+    assert void is None and case.status == "closed"
+
+
+def test_a_retry_is_shown_the_case_as_it_stood_when_it_opened():
+    # The case opens at 170 s; by the time the arbiter is asked again, more has happened: a new
+    # sighting of the disputed goal on a new track, that track's identity, a source merged into the
+    # case, a nearby event, an observation ruled out. The packet is the same as at 170 s: the
+    # retry's tools and the verdict's checks are bounded there too.
+    from matchlive.memory.types import Event, Justification, Participant
+    mem = goal_and_replay()
+    [case] = [c for c in mem.cases.values() if c.status == "open"]
+    players = [p | {"jersey_number": str(i), "short_name": p["hash"]} for i, p in enumerate(ROSTER)]
+    prematch = {"teams": {"home": "H", "away": "A"}, "jersey_colors": {"home": ["blue", "#0000FF"], "away": ["red", "#FF0000"]},
+                "sides": {1: {"home": "left", "away": "right"}, 2: {"home": "right", "away": "left"}}, "players": players}
+    opened = (1, 170)
+    before = build_packet(mem, case, opened, {}, prematch, 90)
+
+    mem.add_justification((1, 200), "E2", Justification("obs:late#0", "observation", True,
+                                                        (Participant("player", track_key=(1, 5, 5)),)))
+    mem.add_entry((1, 200), Identity((1, 5, 5), "h1"), Justification("vote:1/5/5:h1", "observation", True))
+    mem.add_evidence((1, 210), case.case_id, ["obs:late#1"])
+    mem.add_entry((1, 220), Event("shot", "home", ((1, 120), (1, 140))), Justification("obs:shot#0", "observation", True))
+    mem.reject_observation((1, 230), "obs:call1#0")
+
+    after = build_packet(mem, case, opened, {}, prematch, 90)
+    assert after == before
+    assert "obs:late" not in after and "5/5" not in after and "rejected" not in after
+    # Asked as of now instead, all of it shows.
+    now = build_packet(mem, case, (1, 240), {}, prematch, 90)
+    assert "obs:late#0" in now and "obs:late#1" in now and "5/5" in now and "rejected" in now

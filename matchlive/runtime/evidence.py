@@ -17,11 +17,11 @@ import numpy as np
 from matchlive.arbiter.agent import Evidence, track_name
 from matchlive.common.cache import cache_path
 from matchlive.events.analyzer import clock
-from matchlive.common.match import Match
+from matchlive.common.match import Match, frame_index, video_id
 from matchlive.memory.store import MatchMemory
 from matchlive.memory.types import Time
 from matchlive.perception.jersey import UNREADABLE, label_to_number
-from matchlive.perception.visualization import draw_ids
+from matchlive.perception.visualization import draw_ids, to_jpeg
 
 
 class EvidenceTools:
@@ -91,7 +91,7 @@ class EvidenceTools:
                 return self._list_events(mem, t_bound, int(args["half"]), float(args["start"]), float(args["end"]))
             if tool == "why":
                 return self._why(mem, t_bound, str(args["entry"]))
-        except (KeyError, TypeError, ValueError, IndexError) as e:
+        except (KeyError, TypeError, ValueError, IndexError, OverflowError) as e:
             return Evidence(f"error: bad arguments for {tool} ({type(e).__name__}: {e})")
         return Evidence(f"error: unknown tool {tool!r}")
 
@@ -111,17 +111,17 @@ class EvidenceTools:
         images, clocks = [], []
         for s in np.linspace(start, end, n):
             # Never round a bounded request into a future frame.
-            f = max(0, int(s * fps))
+            f = frame_index(s, fps)
             cap.set(cv2.CAP_PROP_POS_FRAMES, f)
             ok, frame = cap.read()
             if not ok:
                 continue
             lo, hi = np.searchsorted(rows[:, 0], f, "left"), np.searchsorted(rows[:, 0], f, "right")
-            frame = draw_ids(frame, [(f"{int(r[1])}/{int(r[3])}", tuple(r[4:8])) for r in rows[lo:hi]])
+            ids = [(f"{int(r[1])}/{int(r[3])}", tuple(float(v) for v in r[4:8])) for r in rows[lo:hi]]
+            frame = draw_ids(frame, ids)
             cv2.putText(frame, clock(s), (12, 40), cv2.FONT_HERSHEY_SIMPLEX, 1.2, (0, 255, 255), 3)
-            ok, jpg = cv2.imencode(".jpg", cv2.resize(frame, (960, 540), interpolation=cv2.INTER_AREA),
-                                   [cv2.IMWRITE_JPEG_QUALITY, 80])
-            images.append(jpg.tobytes())
+            images.append(to_jpeg(frame, {"video": video_id(self.match, half), "frame": f, "ids": ids,
+                                          "clock": clock(s)}))
             clocks.append(clock(s))
         cap.release()
         return Evidence(f"{len(images)} frames of half {half}, {clocks[0] if clocks else ''}–{clocks[-1] if clocks else ''}; "
@@ -137,7 +137,7 @@ class EvidenceTools:
             return Evidence("error: that track had not been seen when the case opened")
         pick = idx[np.linspace(0, len(idx) - 1, min(self.cfg["crops"], len(idx))).round().astype(int)]
         cap = cv2.VideoCapture(str(self.match.video_path(half)))
-        tiles = []
+        tiles, shown = [], []
         for r in rows[pick]:
             cap.set(cv2.CAP_PROP_POS_FRAMES, int(r[0]))
             ok, frame = cap.read()
@@ -149,13 +149,14 @@ class EvidenceTools:
             crop = frame[y0:int(y + 1.1 * h), x0:int(x + 1.2 * w)]
             if crop.size:
                 tiles.append(cv2.resize(crop, (int(200 * crop.shape[1] / crop.shape[0]), 200)))
+                shown.append((int(r[0]), *(float(v) for v in r[4:8])))
         cap.release()
         if not tiles:
             return Evidence("error: no picture of that track")
-        ok, jpg = cv2.imencode(".jpg", np.hstack(tiles), [cv2.IMWRITE_JPEG_QUALITY, 85])
+        # Each tile: the frame and the box it is cut from (with a margin, 200 px high).
+        jpg = to_jpeg(np.hstack(tiles), {"video": video_id(self.match, half), "crops": shown}, quality=85, size=None)
         s0, s1 = rows[pick[0], 0] / self.fps[half], rows[pick[-1], 0] / self.fps[half]
-        return Evidence(f"{len(tiles)} pictures of track {track_name(key)} between {clock(s0)} and {clock(s1)}",
-                        [jpg.tobytes()])
+        return Evidence(f"{len(tiles)} pictures of track {track_name(key)} between {clock(s0)} and {clock(s1)}", [jpg])
 
     def _jersey_reads(self, t_bound: Time, key: tuple) -> Evidence:
         idx = self._track(key)
@@ -179,9 +180,11 @@ class EvidenceTools:
         return Evidence(f"events in half {half} {clock(start)}–{clock(end)}:\n" + ("\n".join(lines) or "(none)"))
 
     def _why(self, mem: MatchMemory, t_bound: Time, entry: str) -> Evidence:
-        if entry not in mem.entries:
+        view = mem.at(t_bound, known_by=t_bound)
+        # Only entries known by then: one written later is no entry yet, not a different error.
+        if entry not in view.mem.entries:
             return Evidence(f"error: no entry {entry}")
-        w = mem.at(t_bound, known_by=t_bound).why(entry)
+        w = view.why(entry)
         js = "; ".join(f"{j['obs_id']} ({j['kind']}, {'rejected' if j['rejected'] else 'holds'})"
                        for j in w["justifications"])
         return Evidence(f"{entry} [{w['status']}] rests on: {js}; open cases: {', '.join(w['open_cases']) or 'none'}")

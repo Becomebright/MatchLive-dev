@@ -2,7 +2,7 @@
 
     python scripts/check_analyzer.py --match "2016-09-16 - 22-00 Chelsea 1 - 2 Liverpool" --run full --half 1 --start 1000
 
-The frames carry the identities the live run gave them (its perceived_half<h>.pkl: a second in two
+The frames carry the identities the live run gave them (its perceived_half<h>.json: a second in two
 windows as the later one saw it).
 
 Writes outputs/check_analyzer/<match>_h<half>_<start>s/: frames.jpg (the labelled frames as
@@ -15,14 +15,14 @@ from __future__ import annotations
 
 import argparse
 import json
-import pickle
 
 import cv2
 import numpy as np
 
 from matchlive.common.api import APIClient, NoAPIKey
+from matchlive.common.cache import load_perceived
 from matchlive.common.config import load_config, run_overrides
-from matchlive.common.match import Match
+from matchlive.common.match import Match, frame_index, video_id
 from matchlive.events.analyzer import build_request, parse_candidates
 
 
@@ -39,18 +39,19 @@ def main():
     config = load_config(overrides=run_overrides(run_dir))
     ev = config["events"]
     match = Match(config, args.match)
-    perceived = pickle.load(open(run_dir / f"perceived_half{args.half}.pkl", "rb"))
+    perceived = load_perceived(run_dir / f"perceived_half{args.half}.json")
     window = (args.start, args.start + ev["window_seconds"])
     cap = cv2.VideoCapture(str(match.video_path(args.half)))
     fps = cap.get(cv2.CAP_PROP_FPS)
     frames = []
     for s in sorted(s for s in perceived if window[0] <= s < window[1]):
-        cap.set(cv2.CAP_PROP_POS_FRAMES, int(round(s * fps)))
+        cap.set(cv2.CAP_PROP_POS_FRAMES, frame_index(s, fps))
         ok, image = cap.read()
         if ok:
             frames.append((s, image))
     request = build_request(args.half, window, frames, perceived, match.prematch, ev["sample_fps"],
-                            config["perception"]["inject"], ev["ask_confidence"])
+                            config["perception"]["inject"], ev["ask_confidence"],
+                            {"video": video_id(match, args.half), "fps": fps})
 
     out_dir = config["paths"]["outputs"] / "check_analyzer" / f"{args.match[:10]}_h{args.half}_{int(args.start)}s"
     out_dir.mkdir(parents=True, exist_ok=True)

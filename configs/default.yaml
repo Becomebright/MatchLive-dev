@@ -166,7 +166,7 @@ consistency:
   card_gap: 60                         # one player carded twice within this is checked
   pair_window: 60                      # a foul's restart follows within this; a free kick's infringement precedes it
   missing_wait: 150                    # a missing partner is judged only this long after the event (window + latency)
-  substitution_limit: 3                # per team; 2015-16 Premier League
+  substitution_limit: null             # per team; null = no count limit (lineup checks still apply); a match's metadata.json may set its own
   # A conflict from per-frame perception goes to the arbiter only once this many independent
   # sources back it (DESIGN.md §6.4): an off-pitch player's number read on k different tracks.
   off_roster_k: 3

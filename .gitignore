@@ -6,6 +6,7 @@ outputs/
 training/
 # the paper draft is its own git repo (synced with Overleaf)
 latex/
+cvpr27-draft/
 
 .env
 # download metadata from `hf download --local-dir .` (docs/SETUP.md)

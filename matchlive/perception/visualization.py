@@ -7,11 +7,12 @@ colour and the track id.
 
 from __future__ import annotations
 
-from typing import Mapping, Sequence
+from typing import Any, Mapping, Sequence
 
 import cv2
 import numpy as np
 
+from matchlive.common.api import Image
 from matchlive.common.types import Detection, Track
 
 # BGR colour per role.
@@ -83,6 +84,18 @@ def draw_ids(frame: np.ndarray, boxes: Sequence[tuple[str, tuple[float, float, f
     for label, (x, y, w, h) in boxes:
         _centered_text(out, label, (int(round(x + w / 2)), max(10, int(round(y)) - 10)), 0.6)
     return out
+
+
+def to_jpeg(image: np.ndarray, key: Mapping[str, Any] | None, quality: int = 80,
+            size: tuple[int, int] | None = (960, 540)) -> bytes:
+    """A picture as a model is shown it: resized to `size` (None: as is) and JPEG-encoded at
+    `quality`. With `key` (what it shows: video, frame, what is drawn on it) it is an Image whose
+    API cache key is that description plus the size and quality, not the JPEG bytes."""
+    if size is not None:
+        image = cv2.resize(image, size, interpolation=cv2.INTER_AREA)
+    ok, jpg = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, quality])
+    data = jpg.tobytes()
+    return data if key is None else Image(data, {**key, "size": size, "quality": quality})
 
 
 def nearest_to_ball(players: Sequence[Detection], ball_point: tuple[int, int] | None) -> Detection | None:

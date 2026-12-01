@@ -179,3 +179,58 @@ def test_cascade_off_keeps_inferences_forward_only():
     assert ("h2", "red_card", True) in [(c.player_id, c.kind, c.derived) for c in view.cards]
     assert "h2" not in view.on_field["home"]
     assert view.player_stats["a1"]["goal"] == 1 and view.player_stats["a2"]["goal"] == 0
+
+
+def test_past_memories_kept_for_reading_are_bounded():
+    # A 90-minute match is read at thousands of past times; only the most recently used
+    # rebuilt memories are kept, and a dropped one is rebuilt the same when read again.
+    mem = MatchMemory(ROSTER)
+    for t in range(1, 301):
+        mem.add_entry(T(t), event("shot", "home", t), seen(f"live#{t}"))
+    scores = [mem.at(T(t)).team_stats["home"]["shot"] for t in range(1, 300)]
+    assert len(mem._past) == MatchMemory.PAST_CACHE
+    assert scores == list(range(1, 300))
+    assert mem.at(T(5)).team_stats["home"]["shot"] == 5               # rebuilt after being dropped
+    assert next(reversed(mem._past)) == 5                              # now the most recently used
+
+
+def test_a_reference_log_opened_read_only_is_never_written(tmp_path):
+    log = tmp_path / "ops.jsonl"
+    writer = MatchMemory(ROSTER, log_path=log)
+    goal = writer.add_entry(T(100), event("goal", "home", 100, player="h1"), seen("live#1"))
+    writer.reject_observation(T(200), "live#1")
+    content = log.read_bytes()
+
+    reader = MatchMemory(ROSTER, log_path=log, read_only=True)
+    assert reader._log is None and reader.status(goal) == "retracted"
+    assert reader.at(T(150)).score["home"] == 1
+    with pytest.raises(RuntimeError):
+        reader.add_entry(T(300), event("goal", "away", 300), seen("live#2"))
+    assert log.read_bytes() == content
+    # A run still writing its log: a last line without its newline is left out.
+    with open(log, "a") as f:
+        f.write(content.splitlines()[0][:20].decode())
+    assert len(MatchMemory(ROSTER, log_path=log, read_only=True).ops) == 2
+    # There is nothing to read in a log that does not exist.
+    with pytest.raises(FileNotFoundError):
+        MatchMemory(ROSTER, log_path=tmp_path / "missing.jsonl", read_only=True)
+    assert not (tmp_path / "missing.jsonl").exists()
+
+
+def test_past_memories_can_be_read_from_many_threads():
+    # The QA answers questions in parallel over one memory: reads at far more distinct times than
+    # the cache keeps, from many threads, never race (a KeyError once failed a question silently)
+    # and each sees memory as known then.
+    from concurrent.futures import ThreadPoolExecutor
+    mem = MatchMemory(ROSTER)
+    for t in range(1, 401):
+        mem.add_entry(T(t), event("shot", "home", t), seen(f"live#{t}"))
+    times = [(k * 37) % 399 + 1 for k in range(4000)]          # 1..399, spread over >> PAST_CACHE
+
+    def shots(t):
+        return t, mem.at(T(t)).team_stats["home"]["shot"]
+
+    with ThreadPoolExecutor(32) as pool:
+        results = list(pool.map(shots, times))
+    assert all(n == t for t, n in results)
+    assert len(mem._past) <= MatchMemory.PAST_CACHE

@@ -141,3 +141,40 @@ def test_arbiter_names_the_players_of_a_seen_substitution():
     assert mem.status(sub) == "retracted"
     assert "h4" in view.on_field["home"] and "h3" not in view.on_field["home"]
     assert view.team_stats["home"]["substitution"] == 1
+
+
+def test_feedback_off_a_vote_ruled_out_does_not_reopen_a_confirmed_identity():
+    # loop.state_to_perception off (the ablation): identity votes over the whole squad, blind to
+    # memory, so after the arbiter rules that track 1/4/2 is h2 and not h1, later windows keep
+    # sending the same h1 vote. It must not demote h2 back to pending, nor open a case each time
+    # (action_plan Phase 0 item 2).
+    from matchlive.events.analyzer import Candidate
+    from matchlive.memory.types import Identity
+    config = copy.deepcopy(CONFIG)
+    config["loop"]["state_to_perception"] = False
+    mem, checker = MatchMemory(ROSTER), ConsistencyChecker(config)
+    track = (1, 4, 2)
+
+    def shot(t_known, player):
+        cand = Candidate("shot", "home", t_known - 30, (("player", track),), False)
+        checker.propose(mem, (1, t_known), 1, (t_known - 45, t_known - 15), cand, f"obs:w{t_known}#0", [player])
+
+    def on_track(player):
+        return [eid for eid, e in mem.entries.items() if isinstance(e, Identity) and e.player_id == player]
+
+    shot(130, "h1")
+    shot(330, "h2")                                   # the track's identity is now disputed
+    [case] = [c for c in mem.cases.values() if c.constraint == "claims_disagree"]
+    verdict = {"summary": "it is h2", "actions": [{"op": "identity", "track": list(track), "player": "h2",
+                                                   "evidence": ["ev1"]}]}
+    assert apply_verdict(mem, (1, 400), case.case_id, verdict, ["ev1"], (1, 330), config["events"]["live_margin"],
+                         lambda key: True, lambda a, b: False) is None
+    assert mem.track_players()[track] == "h2" and "vote:1/4/2:h1" in mem.rejected
+    h1_entries, n_cases = on_track("h1"), len(mem.cases)
+
+    for t in (500, 700, 900):                         # the ruled-out vote, again and again
+        shot(t, "h1")
+    assert mem.track_players()[track] == "h2"
+    assert all(mem.status(eid) == "confirmed" for eid in on_track("h2"))
+    assert on_track("h1") == h1_entries and len(mem.cases) == n_cases
+    assert not [c for c in mem.cases.values() if c.status == "open"]

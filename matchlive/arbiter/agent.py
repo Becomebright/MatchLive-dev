@@ -37,6 +37,9 @@ class Decision:
     calls: int
     latency: float                  # seconds, summed over the calls
     note: str = ""                  # why there is no verdict
+    # The evidence ids that came back as a tool error ("error: ..."): they show nothing, so no
+    # write may cite them (arbiter.verdict).
+    errors: list[str] = field(default_factory=list)
 
 
 # What each constraint means, in the words the arbiter reads.
@@ -109,11 +112,15 @@ def instructions(config: Mapping[str, Any], round: int) -> str:
 def build_packet(mem: MatchMemory, case: Case, t_bound: Time, observations: Mapping[str, Mapping[str, Any]],
                  prematch: Mapping[str, Any], near: float) -> str:
     """The case as text: `observations` maps an observation id to what produced it (the
-    analyzer window and candidate); `near` s around the members lists neighbouring events."""
+    analyzer window and candidate); `near` s around the members lists neighbouring events.
+    Everything comes from memory as known by `t_bound`, the case included (its evidence then): a
+    retry, asked later, is shown the case exactly as the first try was, as its tools and the
+    verdict's checks see it."""
     teams, kits, sides = prematch["teams"], prematch["jersey_colors"], prematch["sides"]
     # Every entry known when the case opened, whatever its interval (a substitution counts 45 s
     # after its sighting, but is known from the sighting on).
     view = mem.at((3, 0.0), known_by=t_bound)
+    mem, case = view.mem, view.mem.cases[case.case_id]
     track_players = mem.track_players()
     lines = [f"Case {case.case_id} — {case.constraint}: {RULES.get(case.constraint, '')}",
              f"The case opened at half {t_bound[0]}, {clock(t_bound[1])}.",
@@ -201,16 +208,21 @@ class Arbiter:
             calls, latency = calls + 1, latency + result.latency
             answer = parse_json(result.text)
             if isinstance(answer.get("verdict"), dict):
-                return Decision(answer["verdict"], [ev.id for ev in evidence], calls, latency)
+                return Decision(answer["verdict"], [ev.id for ev in evidence], calls, latency, errors=_errors(evidence))
             requests = answer.get("requests")
             if not isinstance(requests, list) or not requests:
-                return Decision(None, [ev.id for ev in evidence], calls, latency, "answered neither requests nor verdict")
+                return Decision(None, [ev.id for ev in evidence], calls, latency, "answered neither requests nor verdict",
+                                _errors(evidence))
             for req in requests[: self.cfg["max_requests"]]:
                 ev = call_tool(str(req.get("tool")), req.get("args") or {}) if isinstance(req, dict) \
                     else Evidence("error: a request must be an object")
                 ev.id = f"ev{len(evidence) + 1}"
                 evidence.append(ev)
-        return Decision(None, [ev.id for ev in evidence], calls, latency, "out of rounds")
+        return Decision(None, [ev.id for ev in evidence], calls, latency, "out of rounds", _errors(evidence))
+
+
+def _errors(evidence: Sequence[Evidence]) -> list[str]:
+    return [ev.id for ev in evidence if ev.text.startswith("error:")]
 
 
 def _observation(obs_id: str, observations: Mapping[str, Mapping[str, Any]], prematch: Mapping[str, Any]) -> str:

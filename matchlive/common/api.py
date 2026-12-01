@@ -3,6 +3,9 @@
 A request is a list of parts — text strings and JPEG images as bytes — so callers never
 build SDK objects. Every response is cached on disk under the hash of (model name +
 request + config), with the model version the API reported and the latency it measured.
+An image enters the key by its logical key when it carries one (`Image`: which frame of which
+video, drawn and encoded how), else by the hash of its bytes; JPEG bytes differ between OpenCV /
+libjpeg builds, so only a logical key lets a cache made on one machine replay on another.
 Replaying from the cache is what lets offline runs apply a result at "issue time +
 measured latency" (DESIGN.md §6.10) reproducibly, and lets ablations share calls whose
 inputs are identical. The key does not depend on the endpoint: the same model answers the
@@ -24,6 +27,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import io
+import ipaddress
 import json
 import os
 import subprocess
@@ -32,7 +36,7 @@ import time
 import wave
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 import yaml
 
@@ -41,6 +45,23 @@ from matchlive.common.config import REPO_ROOT
 
 class NoAPIKey(RuntimeError):
     """A request missed the cache and there is no API key to make it: never retried or skipped."""
+
+
+class Image(bytes):
+    """A JPEG that carries a logical key: what it shows and how it was made, e.g. {"video":
+    "<match>/half1", "frame": 1234, "ids": [...], "size": [960, 540], "quality": 80}. It is the
+    JPEG's bytes everywhere else; only the cache key reads `key` (a hash of that description).
+    Whatever changes the picture must be in the description; a change to how pictures are drawn
+    bumps IMAGE_KEY_VERSION."""
+    key: str
+
+    def __new__(cls, jpeg: bytes, key: Mapping[str, Any]):
+        image = super().__new__(cls, jpeg)
+        image.key = hashlib.sha256(json.dumps({"v": IMAGE_KEY_VERSION, **key}, sort_keys=True).encode()).hexdigest()
+        return image
+
+
+IMAGE_KEY_VERSION = 1
 
 
 @dataclass(frozen=True)
@@ -77,21 +98,32 @@ class APIClient:
         asks for a JSON answer; `reasoning` ("low", ...) sets the model's reasoning effort
         (by default the model's own), for a caller that cannot wait for a long think."""
         model = self.config["model"]
-        # Images enter the key by content hash, so the key stays small and identical
-        # images always give the same key.
-        request = {"model": model, "json": json_output,
-                   "parts": [p if isinstance(p, str) else "jpeg:" + hashlib.sha256(p).hexdigest() for p in parts]}
-        if reasoning is not None:               # in the key only when set: earlier keys are unchanged
-            request["reasoning"] = reasoning
-        if self.config.get("extra_body"):       # server-specific fields, e.g. thinking off on a local vLLM
-            request["extra_body"] = self.config["extra_body"]
         transport = self.config.get("transport", "chat_completions")
         if transport not in ("chat_completions", "responses"):
             raise ValueError(f"unsupported API transport: {transport}")
-        if transport != "chat_completions":
-            request["transport"] = transport  # Keep historical cache keys unchanged for chat.
-        call_id = hashlib.sha256(json.dumps(request).encode()).hexdigest()[:16]
+
+        def key(logical: bool) -> str:
+            # Images enter the key by their logical key (Image) or by content hash, so the key stays
+            # small and the same picture always gives the same key.
+            request = {"model": model, "json": json_output,
+                       "parts": [p if isinstance(p, str) else "image:" + p.key if logical and isinstance(p, Image)
+                                 else "jpeg:" + hashlib.sha256(p).hexdigest() for p in parts]}
+            if reasoning is not None:               # in the key only when set: earlier keys are unchanged
+                request["reasoning"] = reasoning
+            if self.config.get("extra_body"):       # server-specific fields, e.g. thinking off on a local vLLM
+                request["extra_body"] = self.config["extra_body"]
+            if transport != "chat_completions":
+                request["transport"] = transport  # Keep historical cache keys unchanged for chat.
+            return hashlib.sha256(json.dumps(request).encode()).hexdigest()[:16]
+
+        call_id = key(logical=True)
         path = self.cache_dir / f"{call_id}.json"
+        # An answer cached before images carried logical keys sits under the hash of the JPEG bytes:
+        # still found where those bytes come out the same (the machine that made it), and filed
+        # under the logical key from then on.
+        legacy = self.cache_dir / f"{key(logical=False)}.json"
+        if not path.exists() and legacy.exists():
+            _write(path, legacy.read_bytes())
         if path.exists():
             with open(path) as f:
                 d = json.load(f)
@@ -239,7 +271,7 @@ class APIClient:
                 if attempt + 1 == self.config.get("max_attempts", 1):
                     raise
                 print(f"api retry {attempt + 1} ({client.base_url.host}): {type(e).__name__}: {str(e)[:120]}", flush=True)
-                if _out_of_quota(e) and current not in self._out:
+                if _out_of_quota(e, client.base_url.host) and current not in self._out:
                     with self._lock:
                         self._out.add(current)
                     print(f"api: {client.base_url} is out of quota, no longer used", flush=True)
@@ -281,13 +313,30 @@ def _write(path: Path, data: bytes) -> None:
     tmp.replace(path)
 
 
-def _out_of_quota(e: Exception) -> bool:
+def _out_of_quota(e: Exception, host: str = "") -> bool:
     """An error that retrying the same endpoint will not fix: the key refused (401 / 402 / 403) or
-    its quota or balance used up (often a 429 that says so)."""
+    its quota or balance used up (often a 429 that says so). A server of our own (a local vLLM, on
+    a loopback or private address) has no quota: what it says ("insufficient KV cache blocks", out
+    of memory) passes once its load drops, so it is retried like any failure. Nor is "insufficient"
+    alone a billing word."""
     status = getattr(e, "status_code", None)
+    if status in (401, 402, 403):
+        return True
+    if _local(host):
+        return False
     text = str(e).lower()
-    return status in (401, 402, 403) or any(w in text for w in ("quota", "insufficient", "balance", "credit",
-                                                                "余额", "额度"))
+    return any(w in text for w in ("insufficient funds", "insufficient_funds", "insufficient_quota", "insufficient_balance",
+                                   "insufficient credits", "quota", "balance", "credit", "billing", "余额", "额度"))
+
+
+def _local(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        address = ipaddress.ip_address(host.strip("[]"))
+    except ValueError:
+        return False
+    return address.is_loopback or address.is_private
 
 
 def _from_tool_calls(message) -> str:

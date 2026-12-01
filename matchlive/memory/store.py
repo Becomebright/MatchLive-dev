@@ -9,7 +9,9 @@ derived from it without any dependency tracking: the next read simply sees the n
 
 Reading the past replays a prefix of the log: t_known never decreases, so the ops known by
 time t are exactly the first ones up to t (DESIGN.md §5.4). The log is JSONL, one op per
-line, flushed as it is written; opening an existing log replays it.
+line, flushed as it is written; opening an existing log replays it. A reader of a finished or
+running run (QA, commentary, evaluation) opens it `read_only`: the log is never opened for
+writing, and a last line still being written is left out.
 
 With `cascade` off (DESIGN.md §7, the forward-only baseline) entry statuses still follow
 their justifications, but every event, once counted by the inferences, stays counted with
@@ -20,7 +22,9 @@ identity leaves the old player credited.
 from __future__ import annotations
 
 import json
+import threading
 from bisect import bisect_right
+from collections import OrderedDict
 from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any, Iterable, Mapping
@@ -30,8 +34,12 @@ from matchlive.memory.view import View
 
 
 class MatchMemory:
+    # How many rebuilt past memories at() keeps (least recently used dropped): a whole match's
+    # worth of distinct read times would otherwise hold a copy of memory per op.
+    PAST_CACHE = 64
+
     def __init__(self, roster: Iterable[Mapping[str, Any]], log_path: str | Path | None = None,
-                 cascade: bool = True):
+                 cascade: bool = True, read_only: bool = False):
         # `roster` is Match.prematch `players`: pre-match facts only (side, starting flag, hash),
         # so nothing after kick-off leaks into the lineups (DESIGN.md §6.8).
         self.roster: dict[str, Mapping[str, Any]] = {str(p["hash"]): p for p in roster}
@@ -46,19 +54,25 @@ class MatchMemory:
         self.cases: dict[str, Case] = {}
         # Only used with cascade off: every event ever counted -> the players it was counted with.
         self._counted_once: dict[str, tuple[str | None, ...]] = {}
-        # Memories rebuilt from the first n ops, by n. The log only grows, so a prefix never changes.
-        self._past: dict[int, MatchMemory] = {}
+        # Memories rebuilt from the first n ops, by n, most recently used last. The log only grows,
+        # so a prefix never changes.
+        self._past: OrderedDict[int, MatchMemory] = OrderedDict()
+        self._past_lock = threading.Lock()
 
+        self.read_only = read_only
         self._log = None
         if log_path is not None:
             log_path = Path(log_path)
-            if log_path.exists():
+            if log_path.exists() or read_only:
                 with open(log_path) as f:
                     for line in f:
+                        if read_only and not line.endswith("\n"):
+                            break           # still being written by a run in progress
                         d = json.loads(line)
                         self._apply(Op(d["op_id"], tuple(d["t_known"]), d["kind"], d["payload"]))
-            log_path.parent.mkdir(parents=True, exist_ok=True)
-            self._log = open(log_path, "a")
+            if not read_only:
+                log_path.parent.mkdir(parents=True, exist_ok=True)
+                self._log = open(log_path, "a")
 
     # ---- writes (each one is an op, DESIGN.md §5.4) ----
 
@@ -97,6 +111,8 @@ class MatchMemory:
         self._record(t_known, "close_case", {"case_id": case_id, "verdict": verdict})
 
     def _record(self, t_known: Time, kind: str, payload: dict[str, Any]) -> None:
+        if self.read_only:
+            raise RuntimeError("this memory was opened read-only")
         t_known = (int(t_known[0]), float(t_known[1]))
         if self.ops and t_known < self.ops[-1].t_known:
             raise ValueError(f"t_known {t_known} is earlier than the last op's {self.ops[-1].t_known}")
@@ -167,10 +183,18 @@ class MatchMemory:
 
     def status(self, entry_id: str) -> str:
         """"confirmed" | "pending" | "retracted", from the entry's justifications (DESIGN.md §5.2)."""
-        holding = [j for _, j in self.justifications[entry_id] if self.holds(j)]
+        js = [j for _, j in self.justifications[entry_id]]
+        holding = [j for j in js if self.holds(j)]
         if not holding:
             return "retracted"
-        if any(j.sufficient for j in holding) and not self.open_cases(entry_id):
+        # A sighting that joined the entry is sufficient because it agrees with another,
+        # independent one (DESIGN.md §6.4), so it suffices only while a second sighting of the
+        # entry still holds: ruling out either of the two leaves the entry pending. The entry's
+        # first justification, a re-check or a paired partner's sighting (both bound by `of`)
+        # and a verdict suffice as written.
+        sightings = {j.obs_id for j in holding if j.kind == "observation" and j.of is None}
+        if any(j.sufficient and (j is js[0] or j.kind != "observation" or j.of is not None or len(sightings) >= 2)
+               for j in holding) and not self.open_cases(entry_id):
             return "confirmed"
         return "pending"
 
@@ -223,12 +247,22 @@ class MatchMemory:
         n = bisect_right(self.ops, known_by, key=lambda op: op.t_known)
         mem = self
         if n < len(self.ops):
-            mem = self._past.get(n)
+            # Readers may share one memory across threads (the QA answers questions in parallel):
+            # the cache is only touched under the lock; a prefix is replayed outside it.
+            with self._past_lock:
+                mem = self._past.get(n)
+                if mem is not None:
+                    self._past.move_to_end(n)
             if mem is None:
                 mem = MatchMemory(self.roster.values(), cascade=self.cascade)
                 for op in self.ops[:n]:
                     mem._apply(op)
-                self._past[n] = mem
+                with self._past_lock:
+                    # Another thread may have rebuilt the same prefix meanwhile: either copy will do.
+                    mem = self._past.setdefault(n, mem)
+                    self._past.move_to_end(n)
+                    if len(self._past) > self.PAST_CACHE:
+                        self._past.popitem(last=False)
         return View(mem, event_time)
 
 

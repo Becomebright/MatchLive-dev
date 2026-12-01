@@ -18,7 +18,7 @@ import cv2
 import numpy as np
 
 from matchlive.common.config import load_config
-from matchlive.common.match import Match
+from matchlive.common.match import Match, frame_index
 from matchlive.perception.detection import RFDETRDetector
 from matchlive.perception.shots import ShotDetector
 from matchlive.perception.tracking import PlayerTracker, select_ball
@@ -42,7 +42,7 @@ def main():
 
     cap = cv2.VideoCapture(str(match.video_path(args.half)))
     fps = cap.get(cv2.CAP_PROP_FPS)
-    start_frame = int(round(args.start * fps))
+    start_frame = frame_index(args.start, fps)
     cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
     detector = RFDETRDetector(perception["detection"], paths["checkpoints"], paths["cache"])
     shots = ShotDetector(perception["shots"]["cut_threshold"])

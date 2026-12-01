@@ -12,6 +12,7 @@ from matchlive.common.config import load_config
 from matchlive.events.analyzer import Candidate
 from matchlive.events.consistency import ConsistencyChecker
 from matchlive.memory.store import MatchMemory
+from matchlive.memory.types import Event, Justification
 
 ROSTER = ([{"hash": f"h{i}", "team_side": "home", "starting": i <= 3} for i in range(1, 5)]
           + [{"hash": f"a{i}", "team_side": "away", "starting": i <= 3} for i in range(1, 5)])
@@ -311,3 +312,124 @@ def test_recheck_falls_with_the_sighting_it_rechecks():
     assert recheck(feed, c, 260, "corner", "home", 201) and mem.status(c) == "confirmed"
     mem.reject_observation((1, 290), f"obs:call{feed.n - 1}#0")
     assert mem.status(c) == "retracted"
+
+
+# ---- two sightings confirm only while both hold (action_plan Phase 0 item 3) ----
+
+def test_two_sightings_confirm_only_while_both_hold():
+    # Either of the two ruled out (e.g. the first was a replay taken for live play) leaves one
+    # lone sighting: the entry is pending again, not confirmed on it.
+    for rejected in ("obs:call1#0", "obs:call2#0"):
+        feed = setup(); mem = feed.mem
+        g = feed(130, "goal", "home", 100)
+        feed(155, "goal", "home", 104)
+        assert mem.status(g) == "confirmed"
+        mem.reject_observation((1, 300), rejected)
+        assert mem.status(g) == "pending"
+        assert mem.at((1, 300)).score == {"home": 0, "away": 0}
+        # Earlier knowledge is untouched: by 200 it was confirmed.
+        assert mem.at((1, 200)).score == {"home": 1, "away": 0}
+
+
+def test_three_sightings_stay_confirmed_while_two_hold():
+    feed = setup(); mem = feed.mem
+    c = feed(130, "corner", "home", 100)
+    feed(155, "corner", "home", 104)
+    feed(180, "corner", "home", 106)
+    mem.reject_observation((1, 300), "obs:call1#0")
+    assert mem.status(c) == "confirmed"
+    mem.reject_observation((1, 310), "obs:call3#0")
+    assert mem.status(c) == "pending"
+
+
+def test_a_verdict_a_paired_partner_and_a_recheck_still_confirm():
+    # A verdict suffices on its own: ruling out the sighting it supports leaves it standing ...
+    feed = setup(); mem = feed.mem
+    g = feed(130, "goal", "home", 100)
+    mem.add_justification((1, 200), g, Justification("verdict:C9", "verdict", True))
+    mem.reject_observation((1, 210), "obs:call1#0")
+    assert mem.status(g) == "confirmed"
+    # ... but a sighting that joined an entry the arbiter added does not, once that verdict is overturned.
+    s = mem.add_entry((1, 220), Event("shot", "away", ((1, 190), (1, 210))), Justification("verdict:C8", "verdict", True))
+    feed(240, "shot", "away", 205)
+    assert mem.status(s) == "confirmed"
+    mem.reject_observation((1, 250), "verdict:C8")
+    assert mem.status(s) == "pending"
+
+    # A foul confirmed by its free kick stays confirmed when a second sighting of it is ruled out:
+    # the pairing stands on the foul's first sighting, which holds.
+    feed = setup(); mem = feed.mem
+    foul = feed(130, "foul", "away", 100)
+    kick = feed(175, "free_kick", "home", 140)
+    assert feed(180, "foul", "away", 104) == foul
+    mem.reject_observation((1, 300), "obs:call3#0")
+    assert mem.status(foul) == mem.status(kick) == "confirmed"
+
+    # A re-check confirms a lone sighting; with that sighting ruled out, a later one alone does not.
+    feed = setup(); mem = feed.mem
+    c = feed(130, "corner", "home", 100)
+    assert recheck(feed, c, 200, "corner", "home", 101) and mem.status(c) == "confirmed"
+    feed(220, "corner", "home", 103)
+    mem.reject_observation((1, 300), "obs:call1#0")
+    assert mem.status(c) == "pending"
+
+
+# ---- the substitution limit (action_plan Phase 0 item 4) ----
+
+# Five starters and five substitutes a side, so a team can make more than three changes.
+SQUAD = ([{"hash": f"h{i}", "team_side": "home", "starting": i <= 5} for i in range(1, 11)]
+         + [{"hash": f"a{i}", "team_side": "away", "starting": i <= 5} for i in range(1, 11)])
+
+
+def squad_feed(limit=None, **overrides):
+    config = copy.deepcopy(CONFIG)
+    config["consistency"].update(overrides)
+    return Feed(MatchMemory(SQUAD), ConsistencyChecker(config, limit))
+
+
+def change(feed, n, out, sub):
+    """The n-th home change (n = 0, 1, ...) seen by two windows, so it is confirmed."""
+    t = 100 + 300 * n
+    for dt in (0, 4):
+        eid = feed(t + 30 + 6 * dt, "substitution", "home", t + dt, out=(10 * n + 1, out), **{"in": (10 * n + 2, sub)})
+    return eid
+
+
+def test_by_default_any_number_of_changes_is_valid():
+    assert CONFIG["consistency"]["substitution_limit"] is None
+    feed = squad_feed(); mem = feed.mem
+    for n in range(5):
+        change(feed, n, f"h{n + 1}", f"h{n + 6}")
+    assert not cases(mem, "substitution_invalid")
+    assert set(mem.at((1, 2000)).on_field["home"]) == {f"h{i}" for i in range(6, 11)}
+    # The lineup checks still hold: h1 is no longer on the pitch, h6 no longer on the bench.
+    s1 = feed(2000, "substitution", "home", 1970, out=(91, "h1"), **{"in": (92, "h7")})
+    s2 = feed(2300, "substitution", "home", 2270, out=(93, "h8"), **{"in": (94, "h6")})
+    assert [c.members for c in cases(mem, "substitution_invalid")] == [(s1,), (s2,)]
+
+
+def test_a_limit_set_in_the_config_is_checked():
+    feed = squad_feed(substitution_limit=3); mem = feed.mem
+    for n in range(3):
+        change(feed, n, f"h{n + 1}", f"h{n + 6}")
+    assert not cases(mem, "substitution_invalid")
+    fourth = feed(1100, "substitution", "home", 1000, out=(41, "h4"), **{"in": (42, "h9")})
+    assert [c.members for c in cases(mem, "substitution_invalid")] == [(fourth,)]
+
+
+def test_a_limit_in_the_match_metadata_overrides_the_config():
+    from matchlive.common.match import prematch
+    metadata = {"home_team_side": "left", "teams": {"home": "Home", "away": "Away"},
+                "jersey_colors": {"home": ["blue", "#0000ff"], "away": ["red", "#ff0000"]},
+                "tactics": {"home": "1-2-2", "away": "1-2-2"}, "game_date": "16/09/2016 - 22:00",
+                "players": [{**p, "name": p["hash"], "short_name": p["hash"], "long_name": p["hash"],
+                             "jersey_number": i, "position": None, "country": "-"}
+                            for i, p in enumerate(SQUAD, 1)]}
+    assert prematch(metadata)["substitution_limit"] is None             # not stated: the config's
+    known = prematch({**metadata, "substitution_limit": 2})
+    feed = squad_feed(known["substitution_limit"], substitution_limit=5); mem = feed.mem
+    for n in range(2):
+        change(feed, n, f"h{n + 1}", f"h{n + 6}")
+    assert not cases(mem, "substitution_invalid")
+    third = feed(800, "substitution", "home", 700, out=(31, "h3"), **{"in": (32, "h8")})
+    assert [c.members for c in cases(mem, "substitution_invalid")] == [(third,)]

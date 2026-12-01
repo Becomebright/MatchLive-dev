@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -40,6 +41,19 @@ class Match:
         return (2, float(timestamp - start2)) if timestamp >= start2 else (1, float(timestamp))
 
 
+def frame_index(second: float, fps: float) -> int:
+    """The video frame shown at `second` of a half: the last one at or before it (floor), never a
+    later one, so a frame bounded by a time never shows what came after it. Every conversion of
+    a time to a frame goes through here, so the perception cache, the frames the models are
+    shown and the images' cache keys (common.api.Image) agree on which frame a time is."""
+    return max(0, math.floor(second * fps))
+
+
+def video_id(match: Any, half: int) -> str:
+    """A half video's logical id, the same on every machine: "<match name>/half<h>"."""
+    return f"{match.name}/half{half}"
+
+
 def prematch(metadata: Mapping[str, Any], kb: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """What is known before kick-off — the only match information the live system gets
     (DESIGN.md §6.8): the team names, kit colours, which goal each team defends in each half,
@@ -47,7 +61,8 @@ def prematch(metadata: Mapping[str, Any], kb: Mapping[str, Any] | None = None) -
     from the announced formation: its line and its side of it). Under "background", for the commentary: the formations,
     venue, referee, round, date and nationalities from metadata.json, and the pre-match
     knowledge base `kb` (scripts/build_kb.py) — each side's manager, captain and facts (the
-    table and form going in, signings, ...), and each player's facts. Everything else in
+    table and form going in, signings, ...), and each player's facts. The competition's
+    substitution limit, if metadata.json gives one ("substitution_limit"). Everything else in
     metadata.json (the final score, the clip list, the attendance, ...) stays out."""
     # home_team_side is the side of the main camera's picture the home team defends in the
     # first half (checked on all six local halves: at kick-off the home kit stands on that
@@ -79,6 +94,9 @@ def prematch(metadata: Mapping[str, Any], kb: Mapping[str, Any] | None = None) -
         "sides": {1: {"home": first, "away": other}, 2: {"home": other, "away": first}},
         "players": players,
         "background": background,
+        # The competition's substitutions per team, if metadata.json states one (optional; e.g. 3
+        # in the 2015-16 Premier League, 5 today); None leaves configs' consistency.substitution_limit.
+        "substitution_limit": metadata.get("substitution_limit"),
     }
 
 

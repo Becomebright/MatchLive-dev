@@ -38,7 +38,7 @@ def scene(monkeypatch):
     config = load_config(overrides=["loop.consistency=false"])
     prematch = {"players": [], "teams": {"home": "Home", "away": "Away"},
                 "jersey_colors": {"home": ["blue", "#0000ff"], "away": ["red", "#ff0000"]}}
-    match = SimpleNamespace(prematch=prematch, video_path=lambda half: "video")
+    match = SimpleNamespace(name="match", prematch=prematch, video_path=lambda half: "video")
     mem = MatchMemory([])
     entry = mem.add_entry((1, 1.0), Event("shot", "home", ((1, 0.5), (1, 1.0))),
                           Justification("live", "observation", True))
@@ -114,3 +114,25 @@ def test_video_evidence_drives_multiround_answer(scene, raw_events):
     answer = QAAgent(tools.cfg, generate).answer(question, ["A", "B"], call_tool, **extra)
     assert answer.choice == "A" and answer.calls == 2
     assert answer.tools == list(VIDEO_TOOLS)
+
+
+def test_clock_carries_into_the_next_minute():
+    from matchlive.events.analyzer import clock
+    assert clock(59.96) == "01:00.0" and clock(119.99) == "02:00.0"
+    assert clock(0) == "00:00.0" and clock(65.25) == "01:05.2" and clock(1830.5) == "30:30.5"
+
+
+def test_list_events_shows_every_event_of_a_long_span():
+    # A count over the second half needs every shot, not the last 80 of them.
+    config = load_config(overrides=["loop.consistency=false"])
+    prematch = {"players": [], "teams": {"home": "Home", "away": "Away"},
+                "jersey_colors": {"home": ["blue", "#0000ff"], "away": ["red", "#ff0000"]}}
+    mem = MatchMemory([])
+    for k in range(120):
+        t = 10.0 + 20 * k
+        mem.add_entry((2, t), Event("shot", "home", ((2, t - 10), (2, t))), Justification(f"obs:{k}#0", "observation", True))
+    perceived = {h: {0.0: ([], None, [], 0), 2700.0: ([], None, [], 0)} for h in (1, 2)}
+    tools = QATools(config, SimpleNamespace(name="match", prematch=prematch, video_path=lambda half: "video"),
+                    mem, perceived, {})
+    text = tools.call((2, 2500.0), "list_events", {"type": "shot", "half": 2}).text
+    assert text.startswith("120 events:") and len(text.splitlines()) == 121

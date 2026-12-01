@@ -17,12 +17,12 @@ import json
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 
-import cv2
 import numpy as np
 
+from matchlive.common.match import frame_index
 from matchlive.common.types import Track
 from matchlive.memory.types import EVENT_TYPES
-from matchlive.perception.visualization import draw_ids, draw_tracks
+from matchlive.perception.visualization import draw_ids, draw_tracks, to_jpeg
 
 
 @dataclass(frozen=True)
@@ -87,15 +87,17 @@ Answer with JSON only:
 
 def build_request(half: int, window: tuple[float, float], frames: Sequence[tuple[float, np.ndarray]],
                   perceived: Mapping[float, tuple[Sequence[Track], tuple | None, Sequence[str | None], int]],
-                  prematch: Mapping[str, Any], sample_fps: float, inject: str, ask_confidence: bool = False) -> Request:
+                  prematch: Mapping[str, Any], sample_fps: float, inject: str, ask_confidence: bool = False,
+                  source: Mapping[str, Any] | None = None) -> Request:
     """`frames`: (second, BGR image) of the sampled frames; `perceived`: second ->
     (tracks with identity, key of the track with the ball at his feet, number read clearly off
     each track, shot) at that frame (runtime.runner.frame_view); `prematch`: Match.prematch;
     `inject` (perception.inject) how who is who reaches the model: "ids_text" (the text block)
     or "overlay_full" (drawn on the frames, v2).
-    `ask_confidence` (the confidence-gating baseline only) adds a "confidence" to each event."""
+    `ask_confidence` (the confidence-gating baseline only) adds a "confidence" to each event.
+    `source` is the video the frames come from (see labelled_frames)."""
     teams, kits, sides = prematch["teams"], prematch["jersey_colors"], prematch["sides"][half]
-    block, images, pid_of = labelled_frames(frames, perceived, prematch, inject == "overlay_full")
+    block, images, pid_of = labelled_frames(frames, perceived, prematch, inject == "overlay_full", source)
     t0, t1 = window
     text = INSTRUCTIONS.format(
         window=f"half {half}, {clock(t0)}-{clock(t1)} of the half video",
@@ -113,13 +115,16 @@ def build_request(half: int, window: tuple[float, float], frames: Sequence[tuple
 
 def labelled_frames(frames: Sequence[tuple[float, np.ndarray]],
                     perceived: Mapping[float, tuple[Sequence[Track], tuple | None, Sequence[str | None], int]],
-                    prematch: Mapping[str, Any], overlay: bool) -> tuple[str, list[str | bytes], dict[tuple, str]]:
+                    prematch: Mapping[str, Any], overlay: bool, source: Mapping[str, Any] | None = None
+                    ) -> tuple[str, list[str | bytes], dict[tuple, str]]:
     """Frames as a model is shown them (the event analyzer, the QA's current view): each
     tracked player marked with a local ID label ("P3"), and a text block saying who each ID is
     as far as identity voting knows (and which is a goalkeeper), who has the ball at his feet
     in each frame, and where the camera cuts. With `overlay` (perception.inject overlay_full, v2),
     who each ID is is drawn on the frames instead (team colour, number and name at his feet) and
-    the text only lists the IDs. Returns (text block, ["Frame k (clock)", JPEG, ...], track key -> ID)."""
+    the text only lists the IDs. Returns (text block, ["Frame k (clock)", JPEG, ...], track key -> ID).
+    `source` = {"video": common.match.video_id, "fps": the video's frame rate}: each JPEG then
+    carries its logical key (common.api.Image) — that frame, with what is drawn on it."""
     players = {p["hash"]: p for p in prematch["players"]}
     teams = prematch["teams"]
     # overlay_full: each team's kit colour (metadata "#RRGGBB" -> BGR), each player's number and name.
@@ -162,31 +167,38 @@ def labelled_frames(frames: Sequence[tuple[float, np.ndarray]],
     parts: list[str | bytes] = []
     for k, (second, image) in enumerate(frames, start=1):
         tracks = perceived[second][0]
+        ids = [(pid_of[t.key], t.bbox_ltwh) for t in tracks]
         if overlay:
             image = draw_tracks(image, tracks, team_bgr=team_bgr, labels=labels)
-        image = draw_ids(image, [(pid_of[t.key], t.bbox_ltwh) for t in tracks])
+        image = draw_ids(image, ids)
+        key = None if source is None else {
+            "video": source["video"], "frame": frame_index(second, source["fps"]), "ids": ids,
+            # overlay_full: each track's ellipse, colour and label.
+            **({"overlay": [(t.bbox_ltwh, t.role, t.track_id, team_bgr.get(t.team), labels.get(t.player_id))
+                            for t in tracks]} if overlay else {})}
         # 960x540 keeps the ID labels legible; JPEG keeps the request small.
-        ok, jpg = cv2.imencode(".jpg", cv2.resize(image, (960, 540), interpolation=cv2.INTER_AREA),
-                               [cv2.IMWRITE_JPEG_QUALITY, 80])
-        parts += [f"Frame {k} ({clock(second)})", jpg.tobytes()]
+        parts += [f"Frame {k} ({clock(second)})", to_jpeg(image, key)]
     return block, parts, pid_of
 
 
 def parse_candidates(text: str, request: Request) -> list[Candidate]:
     """The model's JSON answer -> candidates. Anything malformed is dropped rather than
-    guessed: an unknown type or frame drops the event, an unknown ID drops the participant."""
+    guessed: an unknown type or frame drops the event, an unknown ID drops the participant.
+    Every field is type-checked before use (an ID given as a list or object is unknown), so no
+    answer, however malformed, raises — a cached one would otherwise fail every re-run."""
     events = parse_json(text).get("events", [])
     n = len(request.seconds)
     out = []
     for e in events if isinstance(events, list) else []:
-        if not isinstance(e, dict) or e.get("type") not in EVENT_TYPES:
+        if not isinstance(e, dict) or not isinstance(e.get("type"), str) or e["type"] not in EVENT_TYPES:
             continue
         frame = e.get("frame")
-        if not isinstance(frame, int) or not 1 <= frame <= n:
+        if not isinstance(frame, int) or isinstance(frame, bool) or not 1 <= frame <= n:
             continue
-        participants = tuple((str(p.get("role")), request.pids[p.get("id")])
-                             for p in e.get("participants") or []
-                             if isinstance(p, dict) and p.get("id") in request.pids)
+        parts = e.get("participants")
+        participants = tuple((str(p.get("role")), request.pids[p["id"]])
+                             for p in (parts if isinstance(parts, list) else [])
+                             if isinstance(p, dict) and isinstance(p.get("id"), str) and p["id"] in request.pids)
         team = e.get("team") if e.get("team") in ("home", "away") else None
         conf = e.get("confidence")
         out.append(Candidate(e["type"], team, request.seconds[frame - 1], participants,
@@ -196,6 +208,8 @@ def parse_candidates(text: str, request: Request) -> list[Candidate]:
 
 def parse_json(text: str) -> dict:
     """A model's JSON answer as a dict ({} if it is not one); a ```json fence is tolerated."""
+    if not isinstance(text, str):
+        return {}
     text = text.strip()
     if text.startswith("```"):
         text = text.strip("`").removeprefix("json").strip()
@@ -213,6 +227,8 @@ def parse_json(text: str) -> dict:
 
 
 def clock(second: float) -> str:
+    # Rounded to the tenth first, so 59.96 s is "01:00.0", not "00:60.0".
+    second = round(second, 1)
     return f"{int(second // 60):02d}:{second % 60:04.1f}"
 
 
