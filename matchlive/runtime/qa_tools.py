@@ -294,7 +294,8 @@ class QATools:
         fps = cap.get(cv2.CAP_PROP_FPS)
         frames = []
         for s in dict.fromkeys(seconds):
-            cap.set(cv2.CAP_PROP_POS_FRAMES, int(round(s * fps)))
+            # Never round a bounded request into a future frame.
+            cap.set(cv2.CAP_PROP_POS_FRAMES, max(0, int(s * fps)))
             ok, image = cap.read()
             if ok:
                 frames.append((s, image))

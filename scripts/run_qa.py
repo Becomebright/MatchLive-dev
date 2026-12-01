@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import json
 import pickle
+import re
 import tempfile
 import time
 from collections import Counter, defaultdict
@@ -31,6 +32,7 @@ from pathlib import Path
 
 from matchlive.app.qa import BLIND_INSTRUCTIONS, EVENTS_INSTRUCTIONS, VIDEO_INSTRUCTIONS, QAAgent, question_text
 from matchlive.common.api import APIClient, NoAPIKey
+from matchlive.common.benchmark import load_questions
 from matchlive.common.config import REPO_ROOT, load_config, run_overrides
 from matchlive.common.match import Match
 from matchlive.events.analyzer import clock
@@ -41,8 +43,12 @@ from matchlive.runtime.qa_tools import QATools, minute_phrase
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--match", required=True)
+    ap.add_argument("--config", default="configs/default.yaml", help="configuration file")
+    ap.add_argument("--benchmark-match", help="v2 dataset match_key, e.g. game1 (not the runtime folder name)")
+    ap.add_argument("--dataset-id", help="dataset namespace stored with each result sample ID")
+    ap.add_argument("--cache-only", action="store_true", help="stop on a cache miss even if credentials exist")
     ap.add_argument("--run", default="full", help="live run name (scripts/run_live.py --name)")
-    ap.add_argument("--mode", default=None,
+    ap.add_argument("--mode", default=None, choices=["tools", "dump_log", "blind", "video", "events"],
                     help="tools | dump_log (default: qa.mode) | blind | video | events (ablation baselines)")
     ap.add_argument("--model", default=None, help="the QA model (qa.api.model); appended to the result file's name")
     ap.add_argument("--benchmark", default="dataset/streamingqa/part1/benchmark-0926.jsonl",
@@ -55,14 +61,33 @@ def main():
                     help="only the questions asked in this half; the first half can be answered while the live "
                          "run is still playing the second (memory as known by a first-half question is complete)")
     args = ap.parse_args()
+    if args.dataset_id and (not re.fullmatch(r"[A-Za-z0-9_-]+", args.dataset_id)):
+        ap.error("--dataset-id must contain only letters, numbers, underscores and hyphens")
+    if args.workers < 1 or (args.limit is not None and args.limit < 1):
+        ap.error("--workers and --limit must be positive")
 
-    run_dir = load_config()["paths"]["outputs"] / "live" / args.match / args.run
+    run_dir = load_config(args.config)["paths"]["outputs"] / "live" / args.match / args.run
     # The run's own settings (e.g. loop.cascade off decides how memory is read).
-    config = load_config(overrides=run_overrides(run_dir) + ([f"qa.api.model={args.model}"] if args.model else []))
+    config = load_config(args.config, overrides=run_overrides(run_dir) + ([f"qa.api.model={args.model}"] if args.model else []))
     mode = args.mode or config["qa"]["mode"]
     # The events baseline is the analyzer's output unchecked: every candidate its own entry.
     assert mode != "events" or not config["loop"]["consistency"], "--mode events reads a loop.consistency=false run"
     match = Match(config, args.match)
+    bench = REPO_ROOT / args.benchmark
+    questions = load_questions(bench, args.benchmark_match or match.metadata["match_key"],
+                               dataset_id=args.dataset_id, match_time=match.match_time)
+    rows = [(q["line"], q) for q in questions if args.half in (None, q["half"])][:args.limit]
+    if not rows or any(q["correct_choice"] is None for _, q in rows):
+        raise ValueError("scored QA requires a nonempty selection with reference answers")
+    # Keep datasets and partial runs separate; refuse to overwrite an existing result.
+    namespace = args.dataset_id or (bench.stem if bench.suffix == ".json" else "")
+    name = mode + (f"_{args.tag}" if args.tag else "") + (f"_{args.model}" if args.model else "") \
+        + (f"_{namespace}" if namespace else "") \
+        + (f"_half{args.half}" if args.half else "") \
+        + (f"_first{args.limit}" if args.limit else "")
+    out_path = config["paths"]["outputs"] / "qa" / args.match / args.run / f"{name}.jsonl"
+    if out_path.exists():
+        raise FileExistsError(f"result already exists; use a new --tag: {out_path}")
     # Read from a copy of the complete lines: the live run may still be appending to the log.
     lines = open(run_dir / "ops.jsonl").read().split("\n")[:-1]
     snapshot = Path(tempfile.mkdtemp()) / "ops.jsonl"
@@ -73,23 +98,21 @@ def main():
     sources = {f"obs:{r['call_id']}#{i}": {"window": r["window"], "candidate": c}
                for r in map(json.loads, open(run_dir / "windows.jsonl")) for i, c in enumerate(r.get("candidates", []))}
     tools = QATools(config, match, mem, perceived, sources)
-    client = APIClient({**config["api"], **config["qa"]["api"]}, config["paths"]["cache"])
+    api_config = {**config["api"], **config["qa"]["api"]}
+    if args.cache_only:
+        # A nonexistent endpoint file makes a miss raise NoAPIKey, without reading credentials.
+        endpoint = Path(tempfile.mkdtemp()) / "no-endpoints.yaml"
+        api_config["endpoint"] = str(endpoint)
+    client = APIClient(api_config, config["paths"]["cache"])
     agent = QAAgent(config["qa"], lambda parts: client.generate(parts, json_output=True))
 
-    bench = REPO_ROOT / args.benchmark
-    if bench.is_dir():
-        # One file per match, named after it; only its question rows (the first row is match metadata).
-        [bench] = [p for p in bench.glob("*.jsonl") if p.stem.endswith(match.metadata["match_key"])]
-    rows = [(i, q) for i, q in enumerate(map(json.loads, open(bench)))
-            if "question" in q and q.get("match_key", match.metadata["match_key"]) == match.metadata["match_key"]
-            and args.half in (None, match.match_time(q["timestamp"])[0])][: args.limit]
     teams, kits = match.prematch["teams"], match.prematch["jersey_colors"]
     match_text = (f"The match: {teams['home']} (home, {kits['home'][0]} kit) vs {teams['away']} "
                   f"(away, {kits['away'][0]} kit).")
 
     def ask(item):
         i, q = item
-        now = match.match_time(q["timestamp"])
+        now = (q["half"], q["second"])
         text = question_text(q["question"], q["options"],
                              f"half {now[0]}, {clock(now[1])} ({minute_phrase(*now)})", match_text)
         letters = [o.split(".")[0] for o in q["options"]]
@@ -110,7 +133,8 @@ def main():
             raise
         except Exception as e:  # noqa: BLE001 — out of API retries: the question goes unanswered
             out = {"choice": None, "error": f"{type(e).__name__}: {e}"}
-        return {"line": i, "category": q["category"], "subcategory": q["subcategory"], "question": q["question"],
+        return {"line": i, "sample_id": q["sample_id"], "half": now[0], "second": now[1],
+                "category": q["category"], "subcategory": q["subcategory"], "question": q["question"],
                 "game_time": q["game_time"], "correct": q["correct_choice"], **out}
 
     t0 = time.time()
@@ -121,13 +145,8 @@ def main():
             if n % 50 == 0:
                 print(f"{n}/{len(rows)} answered, {time.time() - t0:.0f} s", flush=True)
 
-    # A partial run (one half, the first N questions) never overwrites the full result file.
-    name = mode + (f"_{args.tag}" if args.tag else "") + (f"_{args.model}" if args.model else "") \
-        + (f"_half{args.half}" if args.half else "") \
-        + (f"_first{args.limit}" if args.limit else "")
-    out_path = config["paths"]["outputs"] / "qa" / args.match / args.run / f"{name}.jsonl"
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(out_path, "w") as f:
+    with open(out_path, "x") as f:
         for r in results:
             f.write(json.dumps(r) + "\n")
 

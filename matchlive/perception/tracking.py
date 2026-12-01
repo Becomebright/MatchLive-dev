@@ -24,14 +24,13 @@ from collections import Counter, defaultdict
 from typing import Any
 
 import numpy as np
-import supervision as sv
-from trackers import BoTSORTTracker, ByteTrackTracker
 
 from matchlive.common.types import Detection, Track
 from matchlive.perception.detection import CLASS_ID_TO_ROLE
 
 
 def _to_supervision(detections: list[Detection]):
+    import supervision as sv
     # The trackers consume supervision's Detections (xyxy + confidence + class_id),
     # so adapt our ltwh Detection list into that format.
     if not detections:
@@ -47,6 +46,7 @@ def _to_supervision(detections: list[Detection]):
 
 class PlayerTracker:
     def __init__(self, config: dict[str, Any], frame_rate: float):
+        from trackers import BoTSORTTracker, ByteTrackTracker
         # `config` is the perception.tracking section of the YAML config.
         tracker_class = {"botsort": BoTSORTTracker, "bytetrack": ByteTrackTracker}[config["algorithm"]]
         self.tracker = tracker_class(frame_rate=float(frame_rate), **config[config["algorithm"]])

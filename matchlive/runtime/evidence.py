@@ -106,7 +106,8 @@ class EvidenceTools:
         cap = cv2.VideoCapture(str(self.match.video_path(half)))
         images, clocks = [], []
         for s in np.linspace(start, end, n):
-            f = int(round(s * fps))
+            # Never round a bounded request into a future frame.
+            f = max(0, int(s * fps))
             cap.set(cv2.CAP_PROP_POS_FRAMES, f)
             ok, frame = cap.read()
             if not ok:

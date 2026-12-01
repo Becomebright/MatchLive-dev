@@ -403,7 +403,8 @@ def run_live(config: dict[str, Any], match: Match, out_dir: Path, client, corrup
         # Sample times on one grid for the whole half, so overlapping windows share frames.
         step = 1 / ev["sample_fps"]
         grid = [k * step for k in range(int(duration / step) + 1)]
-        wanted = {int(round(s * fps)): s for s in grid}
+        # Select the source frame at or before each requested time.
+        wanted = {max(0, int(s * fps)): s for s in grid}
         resolver = IdentityResolver(config["perception"]["identity"], kit_lab(prematch["jersey_colors"]))
         cap = cv2.VideoCapture(str(match.video_path(half)))
         video = {"pos": 0}
@@ -439,7 +440,7 @@ def run_live(config: dict[str, Any], match: Match, out_dir: Path, client, corrup
             for s in [s for s in images if window[0] <= s < window[1]]:
                 tracks, jersey, det = raw.get(s, ([], np.zeros((0, 2)), np.zeros((0, 6))))
                 perceived[s] = frame_view(config, resolver.resolve(tracks, roster, confirmed), jersey, det,
-                                          int(arrays["shot_id"][int(round(s * fps))]))
+                                          int(arrays["shot_id"][max(0, int(s * fps))]))
             halves[half]["seen"] = window[1]
             r = analyze(half, window)
             if "error" in r:

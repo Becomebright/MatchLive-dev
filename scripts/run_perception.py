@@ -17,12 +17,13 @@ from matchlive.runtime.runner import MatchRunner
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--match", required=True)
+    ap.add_argument("--config", default="configs/default.yaml")
     ap.add_argument("--half", type=int, required=True)
     ap.add_argument("--start", type=float, default=0.0, help="start second within the half")
     ap.add_argument("--seconds", type=float, help="segment length (default: to the end of the half)")
     args = ap.parse_args()
 
-    config = load_config()
+    config = load_config(args.config)
     match = Match(config, args.match)
     # Our videos are 25 fps (DESIGN.md §4); the runner reads the real rate from the video.
     start_frame = int(round(args.start * 25))
