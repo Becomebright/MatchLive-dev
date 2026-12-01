@@ -563,7 +563,6 @@ def run_commentary(config: dict[str, Any], match: Match, run_dir: Path, client,
     from matchlive.app.commentary import Commentator, CommentaryPolicy, speaking_time
     from matchlive.app.tts import NoVoice, Voice
     from matchlive.common.api import APIClient, NoAPIKey
-    from matchlive.common.speech import GeminiTTSClient
     from matchlive.events.analyzer import clock
     from matchlive.runtime.qa_tools import QATools
 
@@ -585,6 +584,7 @@ def run_commentary(config: dict[str, Any], match: Match, run_dir: Path, client,
                               match.prematch["players"], policy.knowledge, policy.lineups)
     backend = cfg["voice"].get("backend", "drama3")
     if backend == "gemini_tts" and isinstance(client, APIClient):
+        from matchlive.common.speech import GeminiTTSClient
         speak_fn = GeminiTTSClient(cfg["voice"], config["api"], config["paths"]["cache"]).speech
     elif backend in ("drama3", "gemini_tts"):
         speak_fn = client.speech

@@ -2,6 +2,7 @@
 
 import base64
 import json
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -57,7 +58,7 @@ def test_gemini_tts_voice_uses_energy_style_and_caches_mp3(monkeypatch, tmp_path
         posts.append((url, headers, json))
         return _Resp()
 
-    monkeypatch.setattr("matchlive.common.speech.requests.post", fake_post)
+    monkeypatch.setitem(sys.modules, "requests", SimpleNamespace(post=fake_post))
 
     voice_cfg = {"backend": "gemini_tts", "provider": "gemini", "model": "gemini-3.8-flash-tts",
                  "voice": "Alnilam", "tones": {"excited": "checkpoints/tts/fenrir_excited"}}

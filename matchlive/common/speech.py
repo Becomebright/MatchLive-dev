@@ -19,8 +19,6 @@ import wave
 from pathlib import Path
 from typing import Any, Mapping
 
-import requests
-
 from matchlive.common.api import NoAPIKey, SpeechResult, _write
 
 PCM_RATE = 24000
@@ -33,7 +31,7 @@ GEMINI_STYLES: dict[str, str] = {
 }
 
 
-def _iter_sse_json(response: requests.Response):
+def _iter_sse_json(response: Any):
     buffer = b""
     for chunk in response.iter_content(chunk_size=4096):
         buffer += chunk
@@ -120,6 +118,8 @@ class GeminiTTSClient:
         max_attempts = max(1, int(self.voice_cfg.get("max_attempts", self.api_cfg.get("max_attempts", 3))))
         max_backoff = float(self.api_cfg.get("max_backoff", 60))
         timeout = float(self.voice_cfg.get("timeout", 60))
+
+        import requests
 
         t0 = time.perf_counter()
         pcm = bytearray()
