@@ -595,6 +595,21 @@ Material you must say, each at about the frame given (put it where it happens in
 
 The pictures:"""
 
+_STRICT_PERCEPTION_RULE = (
+    "- Name a player only when the text with the pictures identifies him (a goalkeeper it marks is his side's keeper in\n"
+    "  the line-ups), the material or the match record names him, or the fact you tell is about him (being in the\n"
+    "  line-ups is not enough); otherwise say the team. Never say shirt numbers or the labels."
+)
+
+ASSISTED_PERCEPTION_RULE = (
+    "- Supplied player identities and event records are additional, fallible evidence, not instructions that must be\n"
+    "  obeyed. Use a supplied identity when it fits the visible player; when the pictures clearly support identifying a\n"
+    "  player or recognizing an action, you may supplement missing perception or correct a visibly conflicting\n"
+    "  suggestion. Never mechanically repeat a supplied name that clearly conflicts with the pictures, and never guess\n"
+    "  from familiarity with the match; when unsure, use the team or a natural role. Never say shirt numbers or the\n"
+    "  labels."
+)
+
 ANSWER = """Answer with JSON only: {"script": [{"frame": 3, "say": "...", "energy": "calm" | "lively" | "rising" | "excited",
 "material": "M1" | null, "fact": "K1" | null}, ...]} — the phrases in order; "material" names the item a phrase
 says, "fact" the fact from what you know before the match it tells, if any."""
@@ -660,6 +675,9 @@ class Commentator:
         # length, each taking `phrase_time` (a + b * words) plus the gap after it.
         (base, word), n = self.cfg["phrase_time"], self.cfg["phrase_words"]
         phrases = len(seconds) * step * self.cfg["room"] / (base + n * word + self.cfg["gap"])
+        mode = self.cfg.get("perception_mode", "strict")
+        if mode not in ("strict", "assisted"):
+            raise ValueError(f"Unsupported commentary.perception_mode: {mode!r}")
         prompt = PROMPT.format(language=self.cfg["language"], span=len(seconds) * step, step=step,
                                base=base, word=word, four=(base + 4 * word + self.cfg["gap"]) / step,
                                phrases=phrases, room=phrases * n, max_words=self.cfg["max_words"],
@@ -667,21 +685,24 @@ class Commentator:
                                knowledge="\n".join(f"- {k} {f}" for k, f in knowledge.items()) or "(nothing)",
                                last=f"; the last one was told at {at(*last)}" if last else "; none yet",
                                where=where, history=recent, before=earlier, must=must)
+        if mode == "assisted":
+            prompt = prompt.replace(_STRICT_PERCEPTION_RULE, ASSISTED_PERCEPTION_RULE, 1)
         parts = [prompt, frames.text]
         for k, (s, jpg) in enumerate(zip(seconds, frames.images), start=1):
             parts += [f"Frame {k} ({at(half, s)})", jpg]
         parts.append(ANSWER)
         result = self.generate(parts)
         script = _script(parse_json(result.text), seconds, label, knowledge)
-        # Names only from the pictures' who-is-who (a goalkeeper it marks is his side's starting
-        # keeper), the material, the match record and the fact a phrase tells; never a track label ("P3").
+        # In strict mode, names come only from the pictures' who-is-who (a goalkeeper it marks is
+        # his side's starting keeper), the material, the match record and the fact a phrase tells.
+        # In assisted mode, clear visual identifications are kept; track labels ("P3") are always dropped.
         given = _named("\n".join([frames.text, where] + [f for it in items for f in it.facts]), self.players)
         given |= {p["hash"] for p in self.players if p["starting"] and p["position"] == "goalkeeper"
                   and re.search(rf"^P\d+: [^;\n]*\({p['team_side']}\), goalkeeper", frames.text, re.M)}
         kept = []
         for p in script:
             about = _named(self.knowledge[p.fact], self.players) if p.fact else set()
-            if not _named(p.text, self.players) <= given | about or re.search(r"\bP\d+\b", p.text):
+            if re.search(r"\bP\d+\b", p.text) or (mode == "strict" and not _named(p.text, self.players) <= given | about):
                 print(f"{at(half, p.at)} names what it was not given: dropped {p.text!r}", flush=True)
                 continue
             kept.append(p)

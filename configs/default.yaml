@@ -52,6 +52,9 @@ qa:
 
 # Live commentary (DESIGN.md §6.9).
 commentary:
+  # strict (default, original prompt and name gate) | assisted (clear pictures may supplement
+  # missing perception or correct an obvious conflict; track labels like P3 are still rejected).
+  perception_mode: strict
   # The commentary is written a stretch of video at a time, as a script of timed phrases over all of
   # its sampled frames (events.sample_fps).
   segment: 10                          # s of video one script covers
