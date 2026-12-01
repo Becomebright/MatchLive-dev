@@ -195,6 +195,7 @@ def run_live(config: dict[str, Any], match: Match, out_dir: Path, client, corrup
     import pickle
 
     from matchlive.arbiter.agent import Arbiter, Decision, build_packet
+    from matchlive.arbiter.prefetch import plan_evidence
     from matchlive.arbiter.verdict import apply_verdict, reject_newest
     from matchlive.common.api import NoAPIKey
     from matchlive.common.cache import load_perception
@@ -239,8 +240,11 @@ def run_live(config: dict[str, Any], match: Match, out_dir: Path, client, corrup
         if void:
             packet += (f"\n\nYour previous verdict on this case was void: {void}. Rule again; every write must cite "
                        "evidence ids returned by the tools in this investigation.")
+        initial = [tools.call(mem, t, req["tool"], req["args"], frame_limit=req.get("frame_limit"))
+                   for req in plan_evidence(mem, case.case_id, sources, t)] if config["arbiter"].get("prefetch") else ()
         try:
-            decision = arbiter.decide(packet, lambda tool, args: tools.call(mem, t, tool, args))
+            decision = arbiter.decide(packet, lambda tool, args: tools.call(mem, t, tool, args),
+                                      initial_evidence=initial)
         except NoAPIKey:
             raise
         except Exception as e:  # noqa: BLE001 — out of API retries: the case stays open, nothing blocks

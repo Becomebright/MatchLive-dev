@@ -178,6 +178,7 @@ arbiter:
   max_frames: 16                       # frames per get_frames
   crops: 8                             # pictures per get_track_crops
   context: 90                          # s around the members within which other events are listed
+  prefetch: false                      # pre-fetch bounded case evidence before round 1 (off preserves cache keys)
 
 perception:
   detection:

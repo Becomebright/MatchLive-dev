@@ -77,10 +77,12 @@ class EvidenceTools:
 
     # ---- the tools ----
 
-    def call(self, mem: MatchMemory, t_bound: Time, tool: str, args: Mapping[str, Any]) -> Evidence:
+    def call(self, mem: MatchMemory, t_bound: Time, tool: str, args: Mapping[str, Any], *,
+             frame_limit: int | None = None) -> Evidence:
         try:
             if tool == "get_frames":
-                return self._frames(t_bound, int(args["half"]), float(args["start"]), float(args["end"]))
+                return self._frames(t_bound, int(args["half"]), float(args["start"]), float(args["end"]),
+                                    frame_limit=frame_limit)
             if tool == "get_track_crops":
                 return self._crops(t_bound, tuple(int(x) for x in args["track"]))
             if tool == "jersey_reads":
@@ -93,7 +95,8 @@ class EvidenceTools:
             return Evidence(f"error: bad arguments for {tool} ({type(e).__name__}: {e})")
         return Evidence(f"error: unknown tool {tool!r}")
 
-    def _frames(self, t_bound: Time, half: int, start: float, end: float) -> Evidence:
+    def _frames(self, t_bound: Time, half: int, start: float, end: float, *,
+                frame_limit: int | None = None) -> Evidence:
         if half > t_bound[0]:
             return Evidence("error: that half had not been played when the case opened")
         if half == t_bound[0]:
@@ -102,7 +105,8 @@ class EvidenceTools:
             return Evidence("error: empty span (nothing after the time the case opened can be seen)")
         self._load(half)
         fps, rows = self.fps[half], self.rows[half]
-        n = int(min(self.cfg["max_frames"], (end - start) * 2 + 1))
+        cap_frames = min(self.cfg["max_frames"], frame_limit) if frame_limit is not None else self.cfg["max_frames"]
+        n = int(min(cap_frames, (end - start) * 2 + 1))
         cap = cv2.VideoCapture(str(self.match.video_path(half)))
         images, clocks = [], []
         for s in np.linspace(start, end, n):

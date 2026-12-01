@@ -184,11 +184,17 @@ class Arbiter:
         self.cfg = config
         self.generate = generate
 
-    def decide(self, packet: str, call_tool: Callable[[str, Mapping[str, Any]], Evidence]) -> Decision:
-        evidence: list[Evidence] = []
+    def decide(self, packet: str, call_tool: Callable[[str, Mapping[str, Any]], Evidence], *,
+               initial_evidence: Sequence[Evidence] = ()) -> Decision:
+        evidence = [Evidence(e.text, list(e.images), f"ev{i}", list(e.seconds))
+                    for i, e in enumerate(initial_evidence, 1)]
         calls, latency = 0, 0.0
         for r in range(1, self.cfg["max_rounds"] + 1):
             parts: list[str | bytes] = [instructions(self.cfg, r), packet]
+            if initial_evidence:
+                parts.append("The case tools have already gathered the initial evidence below. Inspect it and rule "
+                             "if it is sufficient. If not, ask only for missing items without repeating an existing "
+                             "request unless you need a narrower or denser view.")
             for ev in evidence:
                 parts += [f"[{ev.id}] {ev.text}", *ev.images]
             result = self.generate(parts)
