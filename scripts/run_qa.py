@@ -30,7 +30,8 @@ from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from matchlive.app.qa import BLIND_INSTRUCTIONS, EVENTS_INSTRUCTIONS, VIDEO_INSTRUCTIONS, QAAgent, question_text
+from matchlive.app.qa import (BLIND_INSTRUCTIONS, EVENTS_INSTRUCTIONS, VIDEO_INSTRUCTIONS,
+                             QAAgent, events_tools_instructions, question_text)
 from matchlive.common.api import APIClient, NoAPIKey
 from matchlive.common.benchmark import load_questions
 from matchlive.common.config import REPO_ROOT, load_config, run_overrides
@@ -48,8 +49,8 @@ def main():
     ap.add_argument("--dataset-id", help="dataset namespace stored with each result sample ID")
     ap.add_argument("--cache-only", action="store_true", help="stop on a cache miss even if credentials exist")
     ap.add_argument("--run", default="full", help="live run name (scripts/run_live.py --name)")
-    ap.add_argument("--mode", default=None, choices=["tools", "dump_log", "blind", "video", "events"],
-                    help="tools | dump_log (default: qa.mode) | blind | video | events (ablation baselines)")
+    ap.add_argument("--mode", default=None, choices=["tools", "dump_log", "blind", "video", "events", "events_tools"],
+                    help="tools | dump_log (default: qa.mode) | blind | video | events | events_tools")
     ap.add_argument("--model", default=None, help="the QA model (qa.api.model); appended to the result file's name")
     ap.add_argument("--benchmark", default="dataset/streamingqa/part1/benchmark-0926.jsonl",
                     help="a JSONL of both matches' questions (with match_key), or a folder of per-match files named "
@@ -71,7 +72,8 @@ def main():
     config = load_config(args.config, overrides=run_overrides(run_dir) + ([f"qa.api.model={args.model}"] if args.model else []))
     mode = args.mode or config["qa"]["mode"]
     # The events baseline is the analyzer's output unchecked: every candidate its own entry.
-    assert mode != "events" or not config["loop"]["consistency"], "--mode events reads a loop.consistency=false run"
+    assert mode not in ("events", "events_tools") or not config["loop"]["consistency"], \
+        "events and events_tools read a loop.consistency=false run"
     match = Match(config, args.match)
     bench = REPO_ROOT / args.benchmark
     questions = load_questions(bench, args.benchmark_match or match.metadata["match_key"],
@@ -119,6 +121,11 @@ def main():
         try:
             if mode == "tools":
                 a = agent.answer(text, letters, lambda tool, targs: tools.call(now, tool, targs))
+            elif mode == "events_tools":
+                a = agent.answer(text, letters, lambda tool, targs: tools.call(
+                    now, tool, targs, allowed=("get_frames", "get_event_evidence", "get_current_view"), status=False),
+                    context=tools.dump_log(now, status=False),
+                    instructions_for=lambda r: events_tools_instructions(config["qa"], r))
             elif mode == "dump_log":
                 a = agent.answer_from_log(text, letters, tools.dump_log(now))
             elif mode == "events":

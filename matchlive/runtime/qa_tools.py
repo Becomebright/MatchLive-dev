@@ -56,7 +56,9 @@ class QATools:
                     times.append(known)
                     ids.append((tr.team, tr.player_id))
 
-    def call(self, now: Time, tool: str, args: Mapping[str, Any]) -> Evidence:
+    def call(self, now: Time, tool: str, args: Mapping[str, Any], *, allowed=None, status: bool = True) -> Evidence:
+        if allowed is not None and tool not in allowed:
+            return Evidence(f"error: tool {tool!r} is not available in this mode")
         try:
             if tool == "get_state":
                 return self._state(now)
@@ -67,7 +69,7 @@ class QATools:
             if tool == "why":
                 return self._why(now, str(args["entry"]))
             if tool == "get_event_evidence":
-                return self._event_evidence(now, str(args["entry"]))
+                return self._event_evidence(now, str(args["entry"]), status=status)
             if tool == "get_frames":
                 return self._frames(now, int(args["half"]), float(args["start"]), float(args["end"]))
             if tool == "get_current_view":
@@ -254,7 +256,7 @@ class QATools:
         return (f"the event analyzer, watching {clock(w0)}-{clock(w1)}, saw {c['type']} by {c['team']} at "
                 f"{clock(c['second'])}{' in a replay' if c['replay'] else ' live'}")
 
-    def _event_evidence(self, now: Time, entry: str) -> Evidence:
+    def _event_evidence(self, now: Time, entry: str, *, status: bool = True) -> Evidence:
         rows = [r for r in self._events(now) if r["id"] == entry]
         if not rows:
             return Evidence(f"error: no event {entry} (known by now)")
@@ -262,7 +264,7 @@ class QATools:
         (_, lo), (_, hi) = r["event"].t_interval
         start, end = (r["second"] - 6, r["second"] + 4) if r["exact"] else (lo, hi)
         ev = self._frames(now, r["half"], max(0.0, start), end)
-        ev.text = self._line(r) + "\n" + ev.text
+        ev.text = self._line(r, status=status) + "\n" + ev.text
         return ev
 
     def _frames(self, now: Time, half: int, start: float, end: float) -> Evidence:

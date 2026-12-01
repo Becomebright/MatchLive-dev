@@ -108,6 +108,30 @@ About the event list:
 Answer with JSON only: {"answer": "B"} with the letter of the option you choose. """ + GUESS
 
 
+EVENTS_TOOLS_INSTRUCTIONS = """You answer questions about a football (soccer) match while it is being broadcast live.
+Below are the two squads and every event an automatic video analyzer has reported so far, without consistency
+checks or arbitration. Nothing after now can be seen. Round {round} of at most {max_rounds}.
+
+About the event list:
+- The video is analysed in 30-s windows overlapping by 5 s, each on its own, and an event is listed 30-90 s after
+  it happens, so what is happening now or happened in the last minute or two is not in it yet.
+- Nothing has been checked or merged: one event may be listed more than once (seen by two overlapping windows,
+  or again in a replay), and some listed events never happened.
+- The players on an event come from reading shirt numbers and are often unidentified.
+""" + CONVENTIONS + """
+
+Tools (at most {max_requests} requests per round):
+- get_frames {{"half": 1, "start": 600, "end": 620}}: up to {max_frames} broadcast frames spread over a span before
+  now; tracked players are labelled P1, P2, ... and the text says who each is, as far as shirt-number reading
+  knows by now, and who has the ball at his feet.
+- get_event_evidence {{"entry": "E12"}}: the same, for the seconds around a listed event.
+- get_current_view {{}}: the same, for the last {current_view} seconds up to now.
+Look at the video to check listed events, identify players, or see what the event list does not hold yet.
+
+Answer with JSON only: {{"requests": [{{"tool": "get_current_view", "args": {{}}}}]}} to gather information, or
+{{"answer": "B"}} with the letter of the option you choose. """ + GUESS + "{last}"
+
+
 @dataclass
 class Answer:
     choice: str | None              # the option letter, None if the model gave none in budget
@@ -128,6 +152,13 @@ def question_text(question: str, options: Sequence[str], now_text: str, match_te
     return f"{match_text}\nIt is now {now_text}.\n\nQuestion: {question}\nOptions:\n" + "\n".join(options)
 
 
+def events_tools_instructions(config: Mapping[str, Any], round: int) -> str:
+    last = "\nThis is the last round: answer now." if round == config["max_rounds"] else ""
+    return EVENTS_TOOLS_INSTRUCTIONS.format(round=round, max_rounds=config["max_rounds"],
+                                           max_requests=config["max_requests"], max_frames=config["max_frames"],
+                                           current_view=config["current_view"], last=last)
+
+
 class QAAgent:
     def __init__(self, config: Mapping[str, Any], generate: Callable[[Sequence[str | bytes]], Any]):
         # `config` is the `qa` section; `generate(parts)` is one JSON-answer model call returning
@@ -136,12 +167,17 @@ class QAAgent:
         self.generate = generate
 
     def answer(self, question: str, letters: Sequence[str],
-               call_tool: Callable[[str, Mapping[str, Any]], Evidence]) -> Answer:
+               call_tool: Callable[[str, Mapping[str, Any]], Evidence], *, context: str | None = None,
+               instructions_for: Callable[[int], str] | None = None) -> Answer:
         """qa.mode tools: rounds of tool requests until an answer, at most max_rounds calls."""
         evidence: list[tuple[str, Evidence]] = []
         out = Answer(None, 0, 0.0)
         for r in range(1, self.cfg["max_rounds"] + 1):
-            parts: list[str | bytes] = [instructions(self.cfg, r), question]
+            prompt = instructions_for(r) if instructions_for is not None else instructions(self.cfg, r)
+            parts: list[str | bytes] = [prompt]
+            if context is not None:
+                parts.append(context)
+            parts.append(question)
             for request, ev in evidence:
                 parts += [f"[{request}] {ev.text}", *ev.images]
             result = self.generate(parts)

@@ -21,7 +21,7 @@ from matchlive.common.config import load_config
 # (match, run of the full system); the events method reads no_consistency instead.
 MATCHES = [("2016-02-07 - 19-00 Chelsea 1 - 1 Manchester United", "full_pool"),
            ("2016-09-16 - 22-00 Chelsea 1 - 2 Liverpool", "full_pool")]
-METHODS = ["blind", "video", "events", "dump_log", "tools"]
+METHODS = ["blind", "video", "events", "events_tools", "dump_log", "tools"]
 # The report's question taxonomy (Table 1): benchmark subcategories grouped as the report counts them.
 # Player attribution includes the foul committer and substitution pair questions.
 SUBCATEGORIES = [("D1 event count", ["counting"]),
@@ -81,7 +81,7 @@ def main():
         for method in METHODS:
             per_match = []
             for match, run in MATCHES:
-                path = qa_dir / match / ("no_consistency" if method == "events" else run) / f"{method}_{args.tag}_{model}.jsonl"
+                path = qa_dir / match / ("no_consistency" if method in ("events", "events_tools") else run) / f"{method}_{args.tag}_{model}.jsonl"
                 if path.exists():
                     per_match.append([json.loads(line) for line in open(path)])
             if len(per_match) == len(MATCHES):
