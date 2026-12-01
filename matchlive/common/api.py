@@ -85,6 +85,11 @@ class APIClient:
             request["reasoning"] = reasoning
         if self.config.get("extra_body"):       # server-specific fields, e.g. thinking off on a local vLLM
             request["extra_body"] = self.config["extra_body"]
+        transport = self.config.get("transport", "chat_completions")
+        if transport not in ("chat_completions", "responses"):
+            raise ValueError(f"unsupported API transport: {transport}")
+        if transport != "chat_completions":
+            request["transport"] = transport  # Keep historical cache keys unchanged for chat.
         call_id = hashlib.sha256(json.dumps(request).encode()).hexdigest()[:16]
         path = self.cache_dir / f"{call_id}.json"
         if path.exists():
@@ -102,6 +107,33 @@ class APIClient:
             extra["extra_body"] = self.config["extra_body"]
 
         def call(client):
+            if transport == "responses":
+                response_content = [{"type": "input_text", "text": p} if isinstance(p, str) else
+                           {"type": "input_image", "image_url": "data:image/jpeg;base64," +
+                            base64.b64encode(p).decode()} for p in parts]
+                kwargs = {"model": model, "input": [{"role": "user", "content": response_content}],
+                          "store": False, "stream": True}
+                if json_output:
+                    kwargs["text"] = {"format": {"type": "json_object"}}
+                response_extra = dict(self.config.get("extra_body") or {})
+                effort = response_extra.pop("reasoning_effort", None)
+                if reasoning is not None or effort is not None:
+                    kwargs["reasoning"] = {"effort": reasoning if reasoning is not None else effort}
+                if response_extra:
+                    kwargs["extra_body"] = response_extra
+                terminal = None
+                with client.responses.create(**kwargs) as stream:
+                    for event in stream:
+                        if event.type == "response.completed":
+                            terminal = event.response
+                        elif event.type in ("response.failed", "response.incomplete", "error"):
+                            raise ValueError(f"Responses stream failed: {event.type}")
+                if terminal is None:
+                    raise ValueError("Responses stream ended without response.completed")
+                text = terminal.output_text
+                if not text:
+                    raise ValueError("empty Responses output")
+                return terminal, text
             resp = client.chat.completions.create(model=model, messages=[{"role": "user", "content": content}], **extra)
             message = resp.choices[0].message if resp.choices else None
             text = (message.content if message else None) or _from_tool_calls(message)
@@ -221,7 +253,14 @@ class APIClient:
         """One SDK client per endpoint of the local file `api.endpoint`, in its order."""
         path = REPO_ROOT / self.config["endpoint"]
         local = yaml.safe_load(path.read_text()) if path.exists() else None
-        endpoints = [e for e in (local or {}).get("endpoints") or [] if e.get("api_key")]
+        endpoints = []
+        for endpoint in (local or {}).get("endpoints") or []:
+            e = dict(endpoint)
+            key = e.get("api_key")
+            if not key and e.get("api_key_env"):
+                key = os.environ.get(e["api_key_env"])
+            if key:
+                endpoints.append({**e, "api_key": key})
         if not endpoints:
             # Replaying from a shared cache needs no key; a request the cache lacks means the run
             # has diverged from the cached one, which must stop the run, not be retried.

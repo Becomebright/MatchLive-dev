@@ -1,0 +1,5 @@
+# Public template only. Use after confirming the user's Gemini provider and budget.
+# Inject the credential into the process environment; do not paste it here.
+endpoints:
+  - base_url: https://generativelanguage.googleapis.com/v1beta/openai/
+    api_key_env: GEMINI_API_KEY
