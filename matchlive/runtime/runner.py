@@ -562,7 +562,8 @@ def run_commentary(config: dict[str, Any], match: Match, run_dir: Path, client,
 
     from matchlive.app.commentary import Commentator, CommentaryPolicy, speaking_time
     from matchlive.app.tts import NoVoice, Voice
-    from matchlive.common.api import NoAPIKey
+    from matchlive.common.api import APIClient, NoAPIKey
+    from matchlive.common.speech import GeminiTTSClient
     from matchlive.events.analyzer import clock
     from matchlive.runtime.qa_tools import QATools
 
@@ -582,7 +583,14 @@ def run_commentary(config: dict[str, Any], match: Match, run_dir: Path, client,
     writer = writer or client
     commentator = Commentator(cfg, lambda parts: writer.generate(parts, json_output=True, reasoning=cfg["reasoning"]),
                               match.prematch["players"], policy.knowledge, policy.lineups)
-    voice = Voice(cfg["voice"], client.speech)
+    backend = cfg["voice"].get("backend", "drama3")
+    if backend == "gemini_tts" and isinstance(client, APIClient):
+        speak_fn = GeminiTTSClient(cfg["voice"], config["api"], config["paths"]["cache"]).speech
+    elif backend in ("drama3", "gemini_tts"):
+        speak_fn = client.speech
+    else:
+        raise ValueError(f"Unsupported commentary.voice.backend: {backend!r}")
+    voice = Voice(cfg["voice"], speak_fn)
 
     def speak(phrase):
         """(audio, duration, latency) of one phrase; a failed synthesis leaves it a subtitle only."""

@@ -106,6 +106,7 @@ commentary:
   # (checkpoints/tts/<name>.wav, its transcript in <name>.txt; made with gemini-3.8-flash-tts's
   # Fenrir voice, results §36). About 0.4 s a phrase.
   voice:
+    backend: drama3                    # drama3 (local voice cloning) | gemini_tts (Gemini API / Vertex AI)
     model: fishaudio/drama-3
     voice: default
     tones:

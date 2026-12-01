@@ -36,8 +36,13 @@ class Voice:
         self.speak = speak
 
     def say(self, text: str, energy: str) -> Utterance:
-        tones = self.cfg["tones"]
-        result = self.speak(text, self.cfg["voice"], tones.get(energy, tones["lively"]), self.cfg["model"])
+        if self.cfg.get("backend", "drama3") == "gemini_tts":
+            styles = self.cfg.get("styles") or {}
+            reference = styles.get(energy, energy)
+        else:
+            tones = self.cfg["tones"]
+            reference = tones.get(energy, tones["lively"])
+        result = self.speak(text, self.cfg["voice"], reference, self.cfg["model"])
         return Utterance(result.path, audio_duration(result.path), result.latency)
 
 
